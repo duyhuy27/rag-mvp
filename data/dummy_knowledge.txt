@@ -1,0 +1,45 @@
+# Lịch sử Trí tuệ Nhân tạo (AI)
+
+## Khởi nguồn (1950s)
+
+Trí tuệ nhân tạo (Artificial Intelligence - AI) được chính thức khai sinh vào năm 1956 tại hội nghị Dartmouth. Alan Turing, nhà toán học người Anh, đã đề xuất "Turing Test" vào năm 1950 để đánh giá khả năng "suy nghĩ" của máy tính.
+
+Năm 1956, John McCarthy đặt ra thuật ngữ "Artificial Intelligence" và cùng với Marvin Minsky, Claude Shannon tổ chức hội nghị Dartmouth - được coi là sự kiện khai sinh của ngành AI.
+
+## Mùa đông AI (AI Winter)
+
+Giai đoạn 1974-1980 và 1987-1993 được gọi là "Mùa đông AI" khi ngành này trải qua sự suy giảm về funding và sự quan tâm. Nguyên nhân chính là kỳ vọng quá cao so với khả năng thực tế của công nghệ thời đó.
+
+Trong giai đoạn này, nhiều dự án AI bị cắt giảm ngân sách, và các nhà nghiên cứu phải đối mặt với sự hoài nghi từ cộng đồng khoa học.
+
+## Thời kỳ phục hưng (1990s-2000s)
+
+Deep Blue của IBM đánh bại nhà vô địch cờ vua thế giới Garry Kasparov vào năm 1997. Đây là cột mốc quan trọng chứng minh AI có thể vượt qua con người trong các tác vụ phức tạp.
+
+Năm 2011, IBM Watson chiến thắng trong chương trình Jeopardy!, đánh bại hai nhà vô địch của chương trình này.
+
+## Kỷ nguyên Deep Learning (2010s)
+
+Năm 2012, AlexNet giành chiến thắng tại cuộc thi ImageNet với khoảng cách lớn, đánh dấu sự bùng nổ của Deep Learning. Mạng neural sâu (Deep Neural Networks) trở thành xu hướng chủ đạo.
+
+Google DeepMind phát triển AlphaGo và đánh bại Lee Sedol (9-dan) vào năm 2016 trong môn cờ vây - một thành tựu được cho là sẽ mất thêm 10 năm nữa mới đạt được.
+
+## Large Language Models (2020s)
+
+GPT-3 ra mắt năm 2020 với 175 tỷ tham số, có khả năng viết văn bản gần giống con người. ChatGPT ra mắt tháng 11/2022 và đạt 100 triệu người dùng chỉ trong 2 tháng.
+
+GPT-4 (2023) và Claude (Anthropic) đánh dấu bước tiến lớn về khả năng reasoning và tuân theo hướng dẫn phức tạp.
+
+## Các khái niệm quan trọng
+
+### Machine Learning
+Machine Learning (Học máy) là nhánh của AI cho phép máy tính học từ dữ liệu mà không cần lập trình tường minh. Có 3 loại chính: Supervised Learning, Unsupervised Learning, và Reinforcement Learning.
+
+### Neural Networks
+Neural Networks (Mạng neural) lấy cảm hứng từ não người, gồm nhiều "neurons" kết nối với nhau. Deep Learning sử dụng nhiều lớp neural networks.
+
+### Natural Language Processing (NLP)
+NLP giúp máy tính hiểu và xử lý ngôn ngữ tự nhiên của con người. Các ứng dụng bao gồm: dịch máy, phân tích cảm xúc, chatbot.
+
+### Retrieval-Augmented Generation (RAG)
+RAG là kỹ thuật kết hợp retrieval (tìm kiếm thông tin) với generation (sinh văn bản). Giúp LLM trả lời chính xác hơn bằng cách cung cấp context từ knowledge base.

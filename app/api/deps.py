@@ -1,0 +1,21 @@
+"""
+Dependency Injection Module.
+
+Provides FastAPI dependencies for database connections,
+services, and configuration access.
+"""
+
+from typing import Annotated
+
+from fastapi import Depends
+
+from app.core.config import Settings, get_settings
+from app.services.embedding_service import EmbeddingService, get_embedding_service
+from app.services.rag_engine import RAGEngine, get_rag_engine
+from app.services.vector_store import VectorService, get_vector_service
+
+# Type aliases for cleaner dependency injection
+SettingsDep = Annotated[Settings, Depends(get_settings)]
+VectorServiceDep = Annotated[VectorService, Depends(get_vector_service)]
+RAGEngineDep = Annotated[RAGEngine, Depends(get_rag_engine)]
+EmbeddingServiceDep = Annotated[EmbeddingService, Depends(get_embedding_service)]

@@ -1,0 +1,937 @@
+"""
+Git Ingestor Service Module.
+
+Production-grade service for cloning GitHub repositories, processing code files
+with language-aware chunking, and indexing them into the RAG vector store.
+
+Features:
+- Safe file reading with size limits and binary detection
+- Mobile-first code splitting strategy (Flutter, Android, iOS)
+- Deep Context Aware Dart/Flutter chunking
+- Metadata enrichment for each chunk
+- Automatic cleanup of temporary files
+"""
+
+import logging
+import os
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from langchain.text_splitter import Language, RecursiveCharacterTextSplitter
+
+from app.services.embedding_service import EmbeddingService, get_embedding_service
+from app.services.vector_store import VectorService, get_vector_service
+
+# Configure module logger
+logger = logging.getLogger(__name__)
+
+
+# ==================================
+# Configuration Constants
+# ==================================
+
+# Maximum file size to process (500KB) - prevents memory issues with large files
+MAX_FILE_SIZE: int = 1024 * 500  # 500KB
+
+# Chunk configuration - optimized for mobile UI code
+CHUNK_SIZE: int = 2000  # Large enough for widget trees
+CHUNK_OVERLAP: int = 200  # Ensures context continuity
+
+# Base directory for cloned repos
+TEMP_REPOS_DIR: str = "/tmp/repos"
+
+
+# ==================================
+# Deep Context Aware Dart Separators
+# ==================================
+# Custom separators optimized for Flutter/Dart code structure.
+# Ordered from largest semantic units (classes) to smallest (characters).
+# This ensures Widget Trees and Flutter components stay intact.
+
+DART_SEPARATORS: List[str] = [
+    # === Top-level declarations (largest units) ===
+    "\nclass ",              # Class definition
+    "\nabstract class ",     # Abstract class
+    "\nmixin ",              # Mixin declaration
+    "\nextension ",          # Extension declaration
+    "\nenum ",               # Enum declaration
+    "\ntypedef ",            # Type alias
+    
+    # === Flutter-specific patterns ===
+    "\n  @override",         # Override methods (build, initState, etc.)
+    "\n  Widget build(",     # Widget build method (CRITICAL for UI)
+    "\n  State<",            # State class creation
+    
+    # === Common method patterns ===
+    "\n  void ",             # Void methods
+    "\n  Future<",           # Async Future methods
+    "\n  Stream<",           # Stream methods
+    "\n  static ",           # Static members
+    "\n  final ",            # Final fields
+    "\n  late ",             # Late initialization
+    
+    # === Testing patterns ===
+    "\n  testWidgets(",      # Flutter widget tests
+    "\n  test(",             # Unit tests
+    "\n  group(",            # Test groups
+    "\n  setUp(",            # Test setup
+    "\n  tearDown(",         # Test teardown
+    
+    # === General code structure ===
+    "\n\n",                  # Paragraph breaks
+    "\n",                    # Line breaks
+    " ",                     # Word boundaries
+    "",                      # Character level (last resort)
+]
+
+
+# ==================================
+# File Filtering Constants
+# ==================================
+
+# Directories to skip (common in mobile/web projects)
+SKIP_DIRECTORIES: Set[str] = {
+    # Package managers & dependencies
+    "node_modules",
+    ".dart_tool",
+    ".pub-cache",
+    "Pods",
+    ".gradle",
+    "build",
+    "dist",
+    # Virtual environments
+    "venv",
+    ".venv",
+    "env",
+    ".env",
+    # Cache & compiled
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    # Version control
+    ".git",
+    ".svn",
+    # IDE
+    ".idea",
+    ".vscode",
+    # iOS/Android build artifacts
+    "DerivedData",
+    ".cxx",
+    # Flutter
+    ".flutter-plugins",
+    ".flutter-plugins-dependencies",
+}
+
+# File patterns to skip
+SKIP_FILE_EXTENSIONS: Set[str] = {
+    # Lock files
+    ".lock",
+    ".lockb",
+    # Logs
+    ".log",
+    # Compiled/Binary
+    ".exe",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".o",
+    ".a",
+    ".class",
+    ".jar",
+    ".pyc",
+    ".pyo",
+    ".dex",
+    # Archives
+    ".zip",
+    ".tar",
+    ".gz",
+    ".rar",
+    ".7z",
+    # Images
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".ico",
+    ".svg",
+    ".webp",
+    ".bmp",
+    ".tiff",
+    # Videos
+    ".mp4",
+    ".mov",
+    ".avi",
+    ".mkv",
+    # Audio
+    ".mp3",
+    ".wav",
+    ".ogg",
+    ".m4a",
+    # Documents
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    # Database
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    # Fonts
+    ".ttf",
+    ".otf",
+    ".woff",
+    ".woff2",
+    ".eot",
+}
+
+# Files to skip by name
+SKIP_FILE_NAMES: Set[str] = {
+    ".env",
+    ".env.local",
+    ".env.production",
+    ".DS_Store",
+    "Thumbs.db",
+    ".gitignore",
+    ".gitattributes",
+}
+
+# ==================================
+# Mobile-First Language Mapping
+# ==================================
+# Note: DART is NOT in LangChain's Language enum.
+# We handle Dart separately with custom DART_SEPARATORS.
+
+LANGUAGE_MAPPING: Dict[str, Language] = {
+    # Android Native
+    ".kt": Language.KOTLIN,
+    ".java": Language.JAVA,
+    # iOS Native
+    ".swift": Language.SWIFT,
+    # Backend/Web
+    ".py": Language.PYTHON,
+    ".js": Language.JS,
+    ".jsx": Language.JS,
+    ".ts": Language.TS,
+    ".tsx": Language.TS,
+    ".go": Language.GO,
+    ".rs": Language.RUST,
+    # Additional
+    ".rb": Language.RUBY,
+    ".php": Language.PHP,
+    ".scala": Language.SCALA,
+    ".c": Language.C,
+    ".cpp": Language.CPP,
+    ".h": Language.C,
+    ".hpp": Language.CPP,
+    ".cs": Language.CSHARP,
+}
+
+# Config files that must be indexed with text splitter (contain important metadata)
+IMPORTANT_CONFIG_FILES: Set[str] = {
+    "pubspec.yaml",      # Flutter version & dependencies
+    "pubspec.lock",      # Flutter locked versions (optional, but useful)
+    "AndroidManifest.xml",  # Android permissions & config
+    "Info.plist",        # iOS app config
+    "Podfile",           # iOS dependencies
+    "build.gradle",      # Android build config
+    "build.gradle.kts",  # Kotlin DSL build config
+    "settings.gradle",   # Android project settings
+    "Package.swift",     # Swift package config
+    "Cargo.toml",        # Rust config
+    "go.mod",            # Go module config
+    "package.json",      # Node.js config
+    "requirements.txt",  # Python dependencies
+    "pyproject.toml",    # Python project config
+}
+
+
+class GitIngestor:
+    """
+    Production-grade service for ingesting code from GitHub repositories.
+    
+    This service handles the complete flow:
+    1. Clone repository to temporary directory
+    2. Clean .git folder to save space
+    3. Walk directory tree with intelligent filtering
+    4. Apply language-aware code chunking (with custom Dart support)
+    5. Enrich chunks with metadata
+    6. Index into vector store
+    7. Cleanup temporary files (guaranteed via finally block)
+    
+    Attributes:
+        vector_service: Service for vector database operations.
+        embedding_service: Service for generating embeddings.
+        task_id: Unique identifier for this ingestion task.
+    """
+    
+    def __init__(
+        self,
+        vector_service: Optional[VectorService] = None,
+        embedding_service: Optional[EmbeddingService] = None,
+    ) -> None:
+        """
+        Initialize the GitIngestor.
+        
+        Args:
+            vector_service: Optional VectorService instance.
+            embedding_service: Optional EmbeddingService instance.
+        """
+        self._vector_service = vector_service
+        self._embedding_service = embedding_service
+        self.task_id: str = str(uuid.uuid4())
+        
+        # Statistics for logging
+        self._stats: Dict[str, int] = {
+            "files_processed": 0,
+            "files_skipped_size": 0,
+            "files_skipped_binary": 0,
+            "files_skipped_encoding": 0,
+            "chunks_created": 0,
+            "dart_files_processed": 0,
+        }
+    
+    async def _get_vector_service(self) -> VectorService:
+        """Get or fetch the vector service."""
+        if self._vector_service is None:
+            self._vector_service = await get_vector_service()
+        return self._vector_service
+    
+    async def _get_embedding_service(self) -> EmbeddingService:
+        """Get or fetch the embedding service."""
+        if self._embedding_service is None:
+            self._embedding_service = await get_embedding_service()
+        return self._embedding_service
+    
+    # ==================================
+    # Safety Guard Functions
+    # ==================================
+    
+    @staticmethod
+    def is_binary_file(file_path: Path, sample_size: int = 1024) -> bool:
+        """
+        Check if a file is binary by looking for null bytes.
+        
+        Binary files contain null bytes (\0) while text files typically don't.
+        This is a fast heuristic that works for most cases.
+        
+        Args:
+            file_path: Path to the file to check.
+            sample_size: Number of bytes to read for checking.
+            
+        Returns:
+            True if file appears to be binary, False otherwise.
+        """
+        try:
+            with open(file_path, "rb") as f:
+                sample = f.read(sample_size)
+                # Null byte indicates binary content
+                return b"\0" in sample
+        except Exception as e:
+            logger.warning("Error checking binary status of %s: %s", file_path, e)
+            return True  # Assume binary on error (safe default)
+    
+    @staticmethod
+    def is_file_too_large(file_path: Path) -> bool:
+        """
+        Check if file exceeds the maximum allowed size.
+        
+        Large files can cause memory issues and often contain
+        generated code or data that isn't useful for RAG.
+        
+        Args:
+            file_path: Path to the file to check.
+            
+        Returns:
+            True if file exceeds MAX_FILE_SIZE, False otherwise.
+        """
+        try:
+            return file_path.stat().st_size > MAX_FILE_SIZE
+        except Exception:
+            return True  # Assume too large on error
+    
+    @staticmethod
+    def safe_read_file(file_path: Path) -> Optional[str]:
+        """
+        Safely read a text file with encoding error handling.
+        
+        Tries UTF-8 first, then falls back to latin-1 if that fails.
+        Uses errors='replace' to handle any remaining encoding issues.
+        
+        Args:
+            file_path: Path to the file to read.
+            
+        Returns:
+            File content as string, or None if reading failed.
+        """
+        encodings = ["utf-8", "latin-1", "cp1252"]
+        
+        for encoding in encodings:
+            try:
+                with open(file_path, "r", encoding=encoding, errors="replace") as f:
+                    return f.read()
+            except UnicodeDecodeError:
+                continue
+            except Exception as e:
+                logger.warning("Error reading %s with %s: %s", file_path, encoding, e)
+                continue
+        
+        logger.warning("Failed to read file with all encodings: %s", file_path)
+        return None
+    
+    def should_skip_file(self, file_path: Path, relative_path: str) -> Tuple[bool, str]:
+        """
+        Determine if a file should be skipped from processing.
+        
+        Checks multiple criteria in order of efficiency (fastest first):
+        1. File name in skip list
+        2. File extension in skip list
+        3. File too large
+        4. Binary file detection
+        
+        Args:
+            file_path: Absolute path to the file.
+            relative_path: Path relative to repo root.
+            
+        Returns:
+            Tuple of (should_skip: bool, reason: str).
+        """
+        file_name = file_path.name
+        extension = file_path.suffix.lower()
+        
+        # Check skip by name
+        if file_name in SKIP_FILE_NAMES:
+            return True, "filename_blocked"
+        
+        # Check skip by extension
+        if extension in SKIP_FILE_EXTENSIONS:
+            return True, "extension_blocked"
+        
+        # Check file size
+        if self.is_file_too_large(file_path):
+            self._stats["files_skipped_size"] += 1
+            logger.warning(
+                "Skipping large file (>%dKB): %s",
+                MAX_FILE_SIZE // 1024,
+                relative_path,
+            )
+            return True, "too_large"
+        
+        # Check if binary (most expensive check, do last)
+        if self.is_binary_file(file_path):
+            self._stats["files_skipped_binary"] += 1
+            logger.debug("Skipping binary file: %s", relative_path)
+            return True, "binary"
+        
+        return False, ""
+    
+    def should_skip_directory(self, dir_name: str) -> bool:
+        """
+        Check if a directory should be skipped during walk.
+        
+        Args:
+            dir_name: Name of the directory (not full path).
+            
+        Returns:
+            True if directory should be skipped.
+        """
+        return dir_name in SKIP_DIRECTORIES or dir_name.startswith(".")
+    
+    # ==================================
+    # Dart Type Detection
+    # ==================================
+    
+    @staticmethod
+    def detect_dart_type(file_path: Path, content: str) -> str:
+        """
+        Detect the type of Dart file for enhanced metadata.
+        
+        Categories:
+        - "widget": Contains StatelessWidget or StatefulWidget (UI components)
+        - "test": Test files (*_test.dart)
+        - "model": Data model files
+        - "controller": Controller/BLoC/Provider files
+        - "code": General Dart code
+        
+        Args:
+            file_path: Path to the Dart file.
+            content: File content.
+            
+        Returns:
+            Dart type string for metadata.
+        """
+        file_name = file_path.name.lower()
+        
+        # Check test files first (by naming convention)
+        if file_name.endswith("_test.dart"):
+            return "test"
+        
+        # Check content for widget patterns
+        if "StatelessWidget" in content or "StatefulWidget" in content:
+            return "widget"
+        
+        # Check for common patterns
+        if "ChangeNotifier" in content or "Cubit" in content or "Bloc" in content:
+            return "controller"
+        
+        if file_name.endswith("_model.dart") or "class " in content and "toJson" in content:
+            return "model"
+        
+        # Check for screen/page patterns
+        if "Screen" in file_name or "Page" in file_name:
+            return "widget"
+        
+        return "code"
+    
+    # ==================================
+    # Chunking Functions
+    # ==================================
+    
+    def get_text_splitter(self, file_path: Path) -> RecursiveCharacterTextSplitter:
+        """
+        Get the appropriate text splitter for a file.
+        
+        Priority order:
+        1. Dart files -> Custom DART_SEPARATORS (Deep Context Aware)
+        2. Config files -> Standard text splitter
+        3. Known code files -> LangChain language-aware splitter
+        4. Unknown -> Standard text splitter
+        
+        Args:
+            file_path: Path to the file.
+            
+        Returns:
+            Configured RecursiveCharacterTextSplitter instance.
+        """
+        file_name = file_path.name
+        extension = file_path.suffix.lower()
+        
+        # === DART SPECIAL HANDLING ===
+        # Use custom deep-context-aware separators for Flutter/Dart
+        if extension == ".dart":
+            logger.debug("Using DART custom splitter for: %s", file_name)
+            return RecursiveCharacterTextSplitter(
+                separators=DART_SEPARATORS,
+                chunk_size=CHUNK_SIZE,
+                chunk_overlap=CHUNK_OVERLAP,
+                length_function=len,
+                is_separator_regex=False,
+            )
+        
+        # === CONFIG FILES ===
+        # Important config files use regular text splitting to preserve structure
+        if file_name in IMPORTANT_CONFIG_FILES:
+            logger.debug("Using text splitter for config file: %s", file_name)
+            return RecursiveCharacterTextSplitter(
+                chunk_size=CHUNK_SIZE,
+                chunk_overlap=CHUNK_OVERLAP,
+                length_function=len,
+            )
+        
+        # === LANGCHAIN SUPPORTED LANGUAGES ===
+        # Use language-aware splitter for known code files
+        if extension in LANGUAGE_MAPPING:
+            language = LANGUAGE_MAPPING[extension]
+            logger.debug("Using %s splitter for: %s", language.value, file_name)
+            return RecursiveCharacterTextSplitter.from_language(
+                language=language,
+                chunk_size=CHUNK_SIZE,
+                chunk_overlap=CHUNK_OVERLAP,
+            )
+        
+        # === DEFAULT ===
+        # Standard text splitter for unknown file types
+        return RecursiveCharacterTextSplitter(
+            chunk_size=CHUNK_SIZE,
+            chunk_overlap=CHUNK_OVERLAP,
+            length_function=len,
+        )
+    
+    def detect_language(self, file_path: Path) -> str:
+        """
+        Detect the programming language of a file.
+        
+        Args:
+            file_path: Path to the file.
+            
+        Returns:
+            Language name as string (e.g., "dart", "kotlin", "unknown").
+        """
+        extension = file_path.suffix.lower()
+        
+        # Map common extensions to language names
+        language_names: Dict[str, str] = {
+            ".dart": "dart",
+            ".kt": "kotlin",
+            ".java": "java",
+            ".swift": "swift",
+            ".py": "python",
+            ".js": "javascript",
+            ".jsx": "javascript",
+            ".ts": "typescript",
+            ".tsx": "typescript",
+            ".go": "go",
+            ".rs": "rust",
+            ".rb": "ruby",
+            ".php": "php",
+            ".c": "c",
+            ".cpp": "cpp",
+            ".h": "c",
+            ".hpp": "cpp",
+            ".cs": "csharp",
+            ".scala": "scala",
+            ".yaml": "yaml",
+            ".yml": "yaml",
+            ".json": "json",
+            ".xml": "xml",
+            ".md": "markdown",
+            ".html": "html",
+            ".css": "css",
+            ".scss": "scss",
+            ".sql": "sql",
+        }
+        
+        return language_names.get(extension, "unknown")
+    
+    # ==================================
+    # Repository Operations
+    # ==================================
+    
+    @staticmethod
+    def extract_repo_name(repo_url: str) -> str:
+        """
+        Extract repository name from GitHub URL.
+        
+        Handles various URL formats:
+        - https://github.com/user/repo
+        - https://github.com/user/repo.git
+        - git@github.com:user/repo.git
+        
+        Args:
+            repo_url: GitHub repository URL.
+            
+        Returns:
+            Repository name (e.g., "repo").
+        """
+        # Remove trailing .git if present
+        url = repo_url.rstrip("/").removesuffix(".git")
+        
+        # Extract last part of path
+        return url.split("/")[-1]
+    
+    def clone_repository(
+        self,
+        repo_url: str,
+        branch: str = "main",
+    ) -> Path:
+        """
+        Clone a GitHub repository to temporary directory.
+        
+        Uses gitpython for cloning with shallow clone (depth=1)
+        to minimize disk usage and clone time.
+        
+        Args:
+            repo_url: GitHub repository URL.
+            branch: Branch to clone (default: "main").
+            
+        Returns:
+            Path to cloned repository.
+            
+        Raises:
+            Exception: If cloning fails.
+        """
+        import git
+        
+        repo_name = self.extract_repo_name(repo_url)
+        clone_path = Path(TEMP_REPOS_DIR) / f"{repo_name}_{self.task_id[:8]}"
+        
+        # Ensure parent directory exists
+        clone_path.parent.mkdir(parents=True, exist_ok=True)
+        
+        logger.info(
+            "Cloning repository: %s (branch: %s) to %s",
+            repo_url,
+            branch,
+            clone_path,
+        )
+        
+        try:
+            # Shallow clone for efficiency
+            git.Repo.clone_from(
+                repo_url,
+                clone_path,
+                branch=branch,
+                depth=1,  # Shallow clone
+                single_branch=True,
+            )
+            logger.info("Successfully cloned repository")
+            return clone_path
+            
+        except git.exc.GitCommandError as e:
+            logger.error("Git clone failed: %s", str(e))
+            raise
+    
+    @staticmethod
+    def cleanup_git_folder(repo_path: Path) -> None:
+        """
+        Remove .git folder to save space.
+        
+        Args:
+            repo_path: Path to cloned repository.
+        """
+        git_folder = repo_path / ".git"
+        if git_folder.exists():
+            shutil.rmtree(git_folder)
+            logger.debug("Removed .git folder")
+    
+    @staticmethod
+    def cleanup_repo(repo_path: Path) -> None:
+        """
+        Safely remove the entire cloned repository.
+        
+        Args:
+            repo_path: Path to cloned repository.
+        """
+        if repo_path.exists():
+            try:
+                shutil.rmtree(repo_path)
+                logger.info("Cleaned up repository at %s", repo_path)
+            except Exception as e:
+                logger.error("Failed to cleanup repository: %s", e)
+    
+    # ==================================
+    # Main Processing Pipeline
+    # ==================================
+    
+    def walk_and_process_files(
+        self,
+        repo_path: Path,
+        repo_name: str,
+        branch: str,
+    ) -> List[Dict[str, Any]]:
+        """
+        Walk repository and process all eligible files.
+        
+        Applies filtering, chunking, and metadata enrichment
+        for each processable file. Special handling for Dart files
+        with dart_type metadata.
+        
+        Args:
+            repo_path: Path to cloned repository.
+            repo_name: Name of the repository.
+            branch: Git branch name.
+            
+        Returns:
+            List of document chunks with metadata.
+        """
+        chunks: List[Dict[str, Any]] = []
+        
+        for root, dirs, files in os.walk(repo_path):
+            # Filter directories in-place (modifies dirs to skip them)
+            dirs[:] = [d for d in dirs if not self.should_skip_directory(d)]
+            
+            for file_name in files:
+                file_path = Path(root) / file_name
+                relative_path = str(file_path.relative_to(repo_path))
+                
+                # Check if file should be skipped
+                should_skip, reason = self.should_skip_file(file_path, relative_path)
+                if should_skip:
+                    continue
+                
+                # Read file content safely
+                content = self.safe_read_file(file_path)
+                if content is None:
+                    self._stats["files_skipped_encoding"] += 1
+                    continue
+                
+                # Skip empty files
+                if not content.strip():
+                    continue
+                
+                # Get appropriate splitter and chunk the content
+                splitter = self.get_text_splitter(file_path)
+                file_chunks = splitter.split_text(content)
+                
+                # Detect language for metadata
+                language = self.detect_language(file_path)
+                
+                # Build base metadata
+                base_metadata = {
+                    "content": "",  # Will be set per chunk
+                    "source": "github",
+                    "repo_name": repo_name,
+                    "branch": branch,
+                    "file_path": relative_path,
+                    "language": language,
+                }
+                
+                # === DART SPECIAL METADATA ===
+                # Add dart_type for enhanced Dart file categorization
+                if language == "dart":
+                    dart_type = self.detect_dart_type(file_path, content)
+                    base_metadata["dart_type"] = dart_type
+                    self._stats["dart_files_processed"] += 1
+                    logger.debug(
+                        "Dart file %s detected as type: %s",
+                        relative_path,
+                        dart_type,
+                    )
+                
+                # Create chunk documents with metadata
+                for i, chunk_content in enumerate(file_chunks):
+                    chunk_doc = {
+                        **base_metadata,
+                        "content": chunk_content,
+                        "chunk_id": i,
+                        "total_chunks": len(file_chunks),
+                    }
+                    chunks.append(chunk_doc)
+                
+                self._stats["files_processed"] += 1
+                self._stats["chunks_created"] += len(file_chunks)
+                
+                logger.debug(
+                    "Processed %s: %d chunks (%s)",
+                    relative_path,
+                    len(file_chunks),
+                    language,
+                )
+        
+        return chunks
+    
+    async def ingest(
+        self,
+        repo_url: str,
+        branch: str = "main",
+    ) -> Dict[str, Any]:
+        """
+        Main ingestion pipeline.
+        
+        Orchestrates the complete flow:
+        1. Clone repository
+        2. Clean .git folder
+        3. Process all files
+        4. Generate embeddings
+        5. Index into vector store
+        6. Cleanup (guaranteed via finally)
+        
+        Args:
+            repo_url: GitHub repository URL.
+            branch: Branch to clone.
+            
+        Returns:
+            Dict with ingestion statistics.
+        """
+        repo_path: Optional[Path] = None
+        repo_name = self.extract_repo_name(repo_url)
+        
+        try:
+            # Step 1: Clone repository
+            repo_path = self.clone_repository(repo_url, branch)
+            
+            # Step 2: Remove .git folder to save space
+            self.cleanup_git_folder(repo_path)
+            
+            # Step 3: Walk and process files
+            logger.info("Processing files in repository...")
+            chunks = self.walk_and_process_files(repo_path, repo_name, branch)
+            
+            if not chunks:
+                logger.warning("No processable files found in repository")
+                return {
+                    "task_id": self.task_id,
+                    "status": "completed",
+                    "repo_name": repo_name,
+                    "branch": branch,
+                    "documents_processed": 0,
+                    "message": "No processable files found",
+                    "stats": self._stats,
+                }
+            
+            logger.info(
+                "Prepared %d chunks from %d files (%d Dart files)",
+                len(chunks),
+                self._stats["files_processed"],
+                self._stats["dart_files_processed"],
+            )
+            
+            # Step 4: Generate embeddings
+            embedding_service = await self._get_embedding_service()
+            texts = [chunk["content"] for chunk in chunks]
+            
+            logger.info("Generating embeddings for %d chunks...", len(texts))
+            embeddings = await embedding_service.embed_texts(texts)
+            
+            # Step 5: Index into vector store
+            vector_service = await self._get_vector_service()
+            
+            logger.info("Indexing into vector store...")
+            documents_added = await vector_service.add_documents(
+                documents=chunks,
+                dense_vectors=embeddings["dense"],
+                sparse_vectors=embeddings["sparse"],
+            )
+            
+            logger.info(
+                "Successfully ingested %d documents from %s",
+                documents_added,
+                repo_name,
+            )
+            
+            return {
+                "task_id": self.task_id,
+                "status": "completed",
+                "repo_name": repo_name,
+                "branch": branch,
+                "documents_processed": documents_added,
+                "message": f"Successfully ingested {documents_added} chunks",
+                "stats": self._stats,
+            }
+            
+        except Exception as e:
+            logger.error("Ingestion failed: %s", str(e))
+            return {
+                "task_id": self.task_id,
+                "status": "failed",
+                "repo_name": repo_name,
+                "branch": branch,
+                "error": str(e),
+                "stats": self._stats,
+            }
+            
+        finally:
+            # Step 6: Cleanup (guaranteed)
+            if repo_path is not None:
+                self.cleanup_repo(repo_path)
+
+
+# ==================================
+# Background Task Function
+# ==================================
+
+async def run_git_ingestion(
+    repo_url: str,
+    branch: str = "main",
+    task_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Run git ingestion as a background task.
+    
+    This function is designed to be called from FastAPI's BackgroundTasks.
+    
+    Args:
+        repo_url: GitHub repository URL.
+        branch: Branch to clone.
+        task_id: Optional task ID for tracking.
+        
+    Returns:
+        Dict with ingestion results.
+    """
+    ingestor = GitIngestor()
+    if task_id:
+        ingestor.task_id = task_id
+    
+    return await ingestor.ingest(repo_url, branch)
