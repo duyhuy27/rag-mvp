@@ -15,6 +15,7 @@ Features:
 import logging
 import os
 import shutil
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -271,6 +272,7 @@ class GitIngestor:
         self,
         vector_service: Optional[VectorService] = None,
         embedding_service: Optional[EmbeddingService] = None,
+        state_manager: Optional["StateManager"] = None,  # NEW: Phase 3
     ) -> None:
         """
         Initialize the GitIngestor.
@@ -278,9 +280,11 @@ class GitIngestor:
         Args:
             vector_service: Optional VectorService instance.
             embedding_service: Optional EmbeddingService instance.
+            state_manager: Optional StateManager for incremental ingestion (Phase 3).
         """
         self._vector_service = vector_service
         self._embedding_service = embedding_service
+        self._state_manager = state_manager  # NEW
         self.task_id: str = str(uuid.uuid4())
         
         # Statistics for logging
@@ -304,6 +308,13 @@ class GitIngestor:
         if self._embedding_service is None:
             self._embedding_service = await get_embedding_service()
         return self._embedding_service
+    
+    def _get_state_manager(self):
+        """Get or create StateManager instance."""
+        if self._state_manager is None:
+            from app.core.state_manager import StateManager
+            self._state_manager = StateManager()
+        return self._state_manager
     
     # ==================================
     # Safety Guard Functions
@@ -701,6 +712,491 @@ class GitIngestor:
             except Exception as e:
                 logger.error("Failed to cleanup repository: %s", e)
     
+
+    # ==================================
+    # Phase 3: Incremental Engine (Git Diff Processing)
+    # ==================================
+    
+    @staticmethod
+    def _get_current_commit_hash(repo_path: Path) -> str:
+        """
+        Get current commit hash from a cloned repository.
+        
+        Args:
+            repo_path: Path to cloned repository (must have .git folder).
+            
+        Returns:
+            Current commit SHA (full 40-character hash).
+            
+        Raises:
+            subprocess.CalledProcessError: If git command fails.
+        """
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            commit_hash = result.stdout.strip()
+            logger.debug("Current commit hash: %s", commit_hash[:8])
+            return commit_hash
+        
+        except subprocess.CalledProcessError as e:
+            logger.error("Failed to get commit hash: %s", e.stderr)
+            raise
+    
+    async def delete_vectors_by_file_path(
+        self,
+        file_path: str,
+        repo_name: str,
+        branch: str,
+    ) -> int:
+        """
+        Delete all vectors for a specific file from Qdrant.
+        
+        Uses scroll API to find all matching points, then batch delete.
+        This is called during incremental ingestion when files are deleted or renamed.
+        
+        Args:
+            file_path: Relative file path (as stored in metadata).
+            repo_name: Repository name for filtering.
+            branch: Branch name for filtering.
+            
+        Returns:
+            Number of points deleted.
+        """
+        vector_service = await self._get_vector_service()
+        
+        try:
+            # Build filter for Qdrant
+            filter_condition = {
+                "must": [
+                    {"key": "file_path", "match": {"value": file_path}},
+                    {"key": "repo_name", "match": {"value": repo_name}},
+                    {"key": "branch", "match": {"value": branch}},
+                ]
+            }
+            
+            # Scroll to find all matching points
+            from qdrant_client.models import Filter, FieldCondition, MatchValue
+            
+            qdrant_filter = Filter(
+                must=[
+                    FieldCondition(
+                        key="file_path",
+                        match=MatchValue(value=file_path),
+                    ),
+                    FieldCondition(
+                        key="repo_name",
+                        match=MatchValue(value=repo_name),
+                    ),
+                    FieldCondition(
+                        key="branch",
+                        match=MatchValue(value=branch),
+                    ),
+                ]
+            )
+            
+            # Get client and search for matching points
+            client = vector_service.client
+            collection_name = vector_service.collection_name
+            
+            # Scroll through all matching points
+            points_to_delete = []
+            offset = None
+            
+            while True:
+                scroll_result = client.scroll(
+                    collection_name=collection_name,
+                    scroll_filter=qdrant_filter,
+                    limit=100,
+                    offset=offset,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+                
+                if not scroll_result[0]:
+                    break
+                
+                points_to_delete.extend([point.id for point in scroll_result[0]])
+                offset = scroll_result[1]
+                
+                if offset is None:
+                    break
+            
+            # Delete points
+            if points_to_delete:
+                client.delete(
+                    collection_name=collection_name,
+                    points_selector=points_to_delete,
+                )
+                logger.info(
+                    "Deleted %d vectors for file: %s",
+                    len(points_to_delete),
+                    file_path,
+                )
+                return len(points_to_delete)
+            else:
+                logger.debug("No vectors found to delete for file: %s", file_path)
+                return 0
+        
+        except Exception as e:
+            logger.error("Failed to delete vectors for %s: %s", file_path, str(e))
+            raise
+    
+    async def process_incremental(
+        self,
+        repo_url: str,
+        branch: str,
+        clone_url: Optional[str] = None,
+        context_description: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Smart incremental ingestion with automatic mode detection.
+        
+        Decision Logic:
+        1. No previous state → FULL INGEST
+        2. Same commit hash → SKIP (no changes)
+        3. Different commit hash → INCREMENTAL INGEST (git diff)
+        
+        Uses Tech Lead's specification: 2-dot git diff (Linear History).
+        
+        Args:
+            repo_url: Repository URL.
+            branch: Branch to process.
+            clone_url: Optional authenticated clone URL (GitLab Enterprise).
+            context_description: Optional context metadata.
+            
+        Returns:
+            Dict with statistics (mode, files_processed, chunks_added, chunks_deleted).
+        """
+        repo_path: Optional[Path] = None
+        repo_name = self.extract_repo_name(repo_url)
+        state_manager = self._get_state_manager()
+        
+        try:
+            # Step 1: Clone repository (full clone for git diff)
+            actual_clone_url = clone_url if clone_url else repo_url
+            
+            import git
+            clone_path = Path(TEMP_REPOS_DIR) / f"{repo_name}_{self.task_id[:8]}"
+            clone_path.parent.mkdir(parents=True, exist_ok=True)
+            
+            logger.info(
+                "Cloning repository for incremental check: %s (branch: %s)",
+                repo_url,
+                branch,
+            )
+            
+            # FULL clone (not shallow) để có git history cho diff
+            git.Repo.clone_from(
+                actual_clone_url,
+                clone_path,
+                branch=branch,
+                # NO depth=1 here - need full history for diff
+            )
+            repo_path = clone_path
+            
+            # Step 2: Get current commit hash
+            current_commit = self._get_current_commit_hash(repo_path)
+            logger.info("Current commit: %s", current_commit[:12])
+            
+            # Step 3: Get last ingested commit from state
+            repo_state = state_manager.get_state(repo_url, branch)
+            
+            # DECISION TREE
+            if repo_state is None:
+                # NO PREVIOUS STATE → FULL INGEST
+                logger.info("No previous state found → Running FULL INGEST")
+                
+                # Remove .git to save space after getting commit hash
+                self.cleanup_git_folder(repo_path)
+                
+                # Run full ingest (existing logic)
+                chunks = self.walk_and_process_files(repo_path, repo_name, branch)
+                
+                if not chunks:
+                    logger.warning("No processable files found")
+                    state_manager.update_state(
+                        repo_url, branch, current_commit, 0, "full"
+                    )
+                    return {
+                        "mode": "full",
+                        "files_processed": 0,
+                        "chunks_added": 0,
+                        "chunks_deleted": 0,
+                        "message": "No processable files found",
+                    }
+                
+                # Generate embeddings and index
+                embedding_service = await self._get_embedding_service()
+                texts = [chunk["content"] for chunk in chunks]
+                embeddings = await embedding_service.embed_texts(texts)
+                
+                vector_service = await self._get_vector_service()
+                documents_added = await vector_service.add_documents(
+                    documents=chunks,
+                    dense_vectors=embeddings["dense"],
+                    sparse_vectors=embeddings["sparse"],
+                )
+                
+                # Update state
+                state_manager.update_state(
+                    repo_url, branch, current_commit, documents_added, "full"
+                )
+                
+                logger.info(
+                    "FULL INGEST completed: %d chunks from %d files",
+                    documents_added,
+                    self._stats["files_processed"],
+                )
+                
+                return {
+                    "mode": "full",
+                    "files_processed": self._stats["files_processed"],
+                    "chunks_added": documents_added,
+                    "chunks_deleted": 0,
+                    "message": f"Full ingest: {documents_added} chunks indexed",
+                }
+            
+            last_commit = repo_state.last_commit_hash
+            logger.info("Last ingested commit: %s", last_commit[:12])
+            
+            if current_commit == last_commit:
+                # NO CHANGES → SKIP
+                logger.info("No changes detected (same commit hash) → SKIP")
+                return {
+                    "mode": "skipped",
+                    "files_processed": 0,
+                    "chunks_added": 0,
+                    "chunks_deleted": 0,
+                    "message": "No changes since last ingestion",
+                }
+            
+            # DIFFERENT COMMITS → INCREMENTAL INGEST
+            logger.info("Commits differ → Running INCREMENTAL INGEST")
+            
+            # Step 4: Run git diff (2-dot strategy for Linear History)
+            try:
+                diff_result = subprocess.run(
+                    ["git", "diff", "--name-status", f"{last_commit}..{current_commit}"],
+                    cwd=repo_path,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                diff_output = diff_result.stdout.strip()
+                
+                if not diff_output:
+                    logger.info("Git diff returned empty → No file changes")
+                    state_manager.update_state(
+                        repo_url, branch, current_commit, repo_state.total_chunks, "incremental"
+                    )
+                    return {
+                        "mode": "incremental",
+                        "files_processed": 0,
+                        "chunks_added": 0,
+                        "chunks_deleted": 0,
+                        "message": "No file changes detected",
+                    }
+                
+            except subprocess.CalledProcessError as e:
+                # FALLBACK: Force push or history rewrite detected
+                logger.warning(
+                    "Git diff failed (likely force push): %s → Falling back to FULL INGEST",
+                    e.stderr,
+                )
+                
+                # Remove .git and run full ingest
+                self.cleanup_git_folder(repo_path)
+                chunks = self.walk_and_process_files(repo_path, repo_name, branch)
+                
+                if chunks:
+                    embedding_service = await self._get_embedding_service()
+                    texts = [chunk["content"] for chunk in chunks]
+                    embeddings = await embedding_service.embed_texts(texts)
+                    
+                    vector_service = await self._get_vector_service()
+                    documents_added = await vector_service.add_documents(
+                        documents=chunks,
+                        dense_vectors=embeddings["dense"],
+                        sparse_vectors=embeddings["sparse"],
+                    )
+                else:
+                    documents_added = 0
+                
+                state_manager.update_state(
+                    repo_url, branch, current_commit, documents_added, "full_fallback"
+                )
+                
+                return {
+                    "mode": "full_fallback",
+                    "files_processed": self._stats["files_processed"],
+                    "chunks_added": documents_added,
+                    "chunks_deleted": 0,
+                    "message": "Fallback to full ingest due to git history issues",
+                }
+            
+            # Step 5: Parse diff output
+            logger.info("Git diff output:\n%s", diff_output)
+            
+            files_to_ingest = []
+            files_to_delete = []
+            chunks_deleted_count = 0
+            
+            for line in diff_output.split("\n"):
+                if not line.strip():
+                    continue
+                
+                parts = line.split("\t", 1)
+                if len(parts) < 2:
+                    continue
+                
+                status = parts[0]
+                file_path = parts[1]
+                
+                # Apply file filtering (same as walk_and_process_files)
+                file_path_obj = repo_path / file_path
+                should_skip, _ = self.should_skip_file(file_path_obj, file_path)
+                
+                if should_skip:
+                    logger.debug("Skipping filtered file: %s", file_path)
+                    continue
+                
+                if status.startswith("A") or status.startswith("M"):
+                    # Added or Modified → Ingest
+                    if status.startswith("M"):
+                        # Modified → Delete old vectors first
+                        files_to_delete.append(file_path)
+                    files_to_ingest.append(file_path)
+                
+                elif status.startswith("D"):
+                    # Deleted → Delete vectors only
+                    files_to_delete.append(file_path)
+                
+                elif status.startswith("R"):
+                    # Renamed → Delete old + Ingest new
+                    # Format: "R100\told_path\tnew_path"
+                    paths = parts[1].split("\t")
+                    if len(paths) == 2:
+                        old_path, new_path = paths
+                        files_to_delete.append(old_path)
+                        
+                        # Check if new path should be ingested
+                        new_path_obj = repo_path / new_path
+                        should_skip_new, _ = self.should_skip_file(new_path_obj, new_path)
+                        if not should_skip_new:
+                            files_to_ingest.append(new_path)
+            
+            logger.info(
+                "Incremental analysis: %d files to ingest, %d files to delete vectors",
+                len(files_to_ingest),
+                len(files_to_delete),
+            )
+            
+            # Step 6: Delete old vectors
+            for file_path in files_to_delete:
+                deleted = await self.delete_vectors_by_file_path(
+                    file_path, repo_name, branch
+                )
+                chunks_deleted_count += deleted
+            
+            # Step 7: Process new/modified files
+            chunks = []
+            for file_path in files_to_ingest:
+                file_path_obj = repo_path / file_path
+                
+                # Read file
+                content = self.safe_read_file(file_path_obj)
+                if content is None or not content.strip():
+                    continue
+                
+                # Get splitter and chunk
+                splitter = self.get_text_splitter(file_path_obj)
+                file_chunks = splitter.split_text(content)
+                
+                # Detect language
+                language = self.detect_language(file_path_obj)
+                
+                # Build metadata
+                base_metadata = {
+                    "source": "github",
+                    "repo_name": repo_name,
+                    "branch": branch,
+                    "file_path": file_path,
+                    "language": language,
+                }
+                
+                # Dart special metadata
+                if language == "dart":
+                    dart_type = self.detect_dart_type(file_path_obj, content)
+                    base_metadata["dart_type"] = dart_type
+                    self._stats["dart_files_processed"] += 1
+                
+                # Add context description if provided
+                if context_description:
+                    base_metadata["context_description"] = context_description
+                
+                # Create chunks
+                for i, chunk_content in enumerate(file_chunks):
+                    chunk_doc = {
+                        **base_metadata,
+                        "content": chunk_content,
+                        "chunk_id": i,
+                        "total_chunks": len(file_chunks),
+                    }
+                    chunks.append(chunk_doc)
+                
+                self._stats["files_processed"] += 1
+                self._stats["chunks_created"] += len(file_chunks)
+            
+            # Step 8: Generate embeddings and index new chunks
+            chunks_added_count = 0
+            if chunks:
+                embedding_service = await self._get_embedding_service()
+                texts = [chunk["content"] for chunk in chunks]
+                embeddings = await embedding_service.embed_texts(texts)
+                
+                vector_service = await self._get_vector_service()
+                chunks_added_count = await vector_service.add_documents(
+                    documents=chunks,
+                    dense_vectors=embeddings["dense"],
+                    sparse_vectors=embeddings["sparse"],
+                )
+            
+            # Step 9: Update state
+            new_total = (repo_state.total_chunks + chunks_added_count - chunks_deleted_count)
+            state_manager.update_state(
+                repo_url, branch, current_commit, new_total, "incremental"
+            )
+            
+            logger.info(
+                "INCREMENTAL INGEST completed: +%d chunks, -%d chunks, %d files processed",
+                chunks_added_count,
+                chunks_deleted_count,
+                len(files_to_ingest),
+            )
+            
+            return {
+                "mode": "incremental",
+                "files_processed": len(files_to_ingest),
+                "chunks_added": chunks_added_count,
+                "chunks_deleted": chunks_deleted_count,
+                "message": f"Incremental: +{chunks_added_count} chunks, -{chunks_deleted_count} chunks",
+            }
+        
+        except Exception as e:
+            logger.error("Incremental ingestion failed: %s", str(e))
+            raise
+        
+        finally:
+            # Cleanup
+            if repo_path is not None and repo_path.exists():
+                self.cleanup_repo(repo_path)
+    
+
     # ==================================
     # Main Processing Pipeline
     # ==================================
@@ -912,26 +1408,77 @@ class GitIngestor:
 # Background Task Function
 # ==================================
 
+
 async def run_git_ingestion(
     repo_url: str,
     branch: str = "main",
     task_id: Optional[str] = None,
+    clone_url: Optional[str] = None,
+    context_description: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Run git ingestion as a background task.
+    Run git ingestion as a background task (Phase 3: Smart Mode).
     
     This function is designed to be called from FastAPI's BackgroundTasks.
+    Automatically detects Full vs Incremental mode using StateManager.
     
     Args:
         repo_url: GitHub repository URL.
         branch: Branch to clone.
         task_id: Optional task ID for tracking.
+        clone_url: Optional authenticated clone URL (GitLab Enterprise).
+        context_description: Optional context metadata for RAG.
         
     Returns:
-        Dict with ingestion results.
+        Dict with ingestion results and mode stats.
     """
-    ingestor = GitIngestor()
+    from app.core.state_manager import StateManager
+    
+    ingestor = GitIngestor(
+        state_manager=StateManager(),  # Singleton instance
+    )
+    
     if task_id:
         ingestor.task_id = task_id
     
-    return await ingestor.ingest(repo_url, branch)
+    logger.info(
+        "Starting smart git ingestion: %s (branch: %s)",
+        repo_url,
+        branch,
+    )
+    
+    try:
+        # Use process_incremental (auto-detects mode)
+        result = await ingestor.process_incremental(
+            repo_url=repo_url,
+            branch=branch,
+            clone_url=clone_url,
+            context_description=context_description,
+        )
+        
+        logger.info(
+            "Git ingestion completed: mode=%s, files=%d, +%d chunks, -%d chunks",
+            result["mode"],
+            result["files_processed"],
+            result["chunks_added"],
+            result["chunks_deleted"],
+        )
+        
+        return {
+            "task_id": task_id or ingestor.task_id,
+            "status": "completed",
+            "repo_name": GitIngestor.extract_repo_name(repo_url),
+            "branch": branch,
+            **result,  # Include mode, files_processed, chunks_added, chunks_deleted, message
+        }
+    
+    except Exception as e:
+        logger.error("Git ingestion failed: %s", str(e))
+        return {
+            "task_id": task_id or ingestor.task_id,
+            "status": "failed",
+            "repo_name": GitIngestor.extract_repo_name(repo_url),
+            "branch": branch,
+            "error": str(e),
+        }
+
