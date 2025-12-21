@@ -1,0 +1,13 @@
+{
+  "version": "1.0",
+  "repos": {
+    "https://gitlab.com/rag8940751/memoria-rag-backend.git_dev_phase_2.5": {
+      "last_commit_hash": "31899b611549585941a3a214642aff86e94a4225",
+      "last_updated_at": "2025-12-21T18:41:50.103756",
+      "repo_url": "https://gitlab.com/rag8940751/memoria-rag-backend.git",
+      "branch": "dev_phase_2.5",
+      "total_chunks": 275,
+      "ingestion_mode": "full"
+    }
+  }
+}

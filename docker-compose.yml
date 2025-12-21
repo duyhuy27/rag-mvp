@@ -43,6 +43,8 @@ services:
     volumes:
       # Mount local code for hot-reload during development
       - ./app:/app/app
+      # Phase 3: Mount data directory for state persistence
+      - ./data:/app/data
     environment:
       # Qdrant Connection (use service name in bridge network)
       - QDRANT_URL=http://qdrant:6333
