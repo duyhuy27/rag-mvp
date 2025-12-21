@@ -12,7 +12,7 @@ from typing import List
 
 from fastapi import APIRouter, BackgroundTasks, status
 
-from app.api.deps import EmbeddingServiceDep, SettingsDep, VectorServiceDep
+from app.api.deps import EmbeddingServiceDep, GitLabServiceDep, SettingsDep, VectorServiceDep
 from app.core.exceptions import IngestionException
 from app.schemas.git_ingest import GitIngestRequest, GitIngestResponse
 from app.schemas.ingest import IngestRequest, IngestResponse
@@ -185,6 +185,8 @@ async def ingest_git_repo(
         repo_url=request.repo_url,
         branch=request.branch,
         task_id=task_id,
+        clone_url=request.clone_url,  # NEW: GitLab authenticated URL
+        context_description=request.context_description,  # NEW: Context metadata
     )
     
     return GitIngestResponse(
@@ -194,3 +196,41 @@ async def ingest_git_repo(
         repo_name=repo_name,
         branch=request.branch,
     )
+
+
+@router.get(
+    "/gitlab/groups/{group_id}/projects",
+    summary="List GitLab group projects",
+    description="Fetch all projects from a GitLab group for batch ingestion.",
+)
+async def list_gitlab_group_projects(
+    group_id: int,
+    gitlab_service: GitLabServiceDep,
+):
+    """
+    List all projects in a GitLab group.
+    
+    This endpoint is used by the CLI tool to browse available projects
+    before triggering batch ingestion.
+    
+    Args:
+        group_id: GitLab group ID.
+        gitlab_service: GitLab service dependency.
+    
+    Returns:
+        List of project dictionaries with metadata.
+    
+    Raises:
+        VectorStoreException: If GitLab API call fails.
+    """
+    logger.info("Fetching projects for GitLab group %d", group_id)
+    
+    projects = await gitlab_service.get_group_projects(group_id)
+    
+    logger.info("Found %d projects in group %d", len(projects), group_id)
+    
+    return {
+        "group_id": group_id,
+        "project_count": len(projects),
+        "projects": projects,
+    }

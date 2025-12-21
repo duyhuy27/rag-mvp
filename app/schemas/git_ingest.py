@@ -14,38 +14,58 @@ class GitIngestRequest(BaseModel):
     Request model for the /ingest/git endpoint.
     
     Attributes:
-        repo_url: GitHub repository URL.
+        repo_url: GitHub or GitLab repository URL.
         branch: The branch to clone (default: "main").
     """
     
     repo_url: str = Field(
         ...,
-        description="GitHub repository URL (e.g., https://github.com/user/repo)",
-        examples=["https://github.com/user/flutter-app"],
+        description="Git repository URL (GitHub or GitLab)",
+        examples=["https://github.com/user/flutter-app", "https://gitlab.com/user/project"],
     )
     branch: str = Field(
         default="main",
         description="The branch to clone",
         examples=["main", "develop", "feature/new-ui"],
     )
+    clone_url: Optional[str] = Field(
+        default=None,
+        description="Optional authenticated clone URL with embedded token (for GitLab Enterprise)",
+        examples=["https://oauth2:token@gitlab.company.com/team/project.git"],
+    )
+    context_description: Optional[str] = Field(
+        default=None,
+        description="High-level description of the repository's purpose/domain for RAG context",
+        examples=["Mobile application for e-commerce", "Backend API for payment processing"],
+    )
     
     @field_validator("repo_url")
     @classmethod
     def validate_repo_url(cls, v: str) -> str:
-        """Validate that the URL looks like a GitHub repository."""
+        """Validate that the URL looks like a Git repository (GitHub or GitLab)."""
         v = v.strip()
         
-        # Check for common GitHub URL patterns
-        valid_prefixes = [
-            "https://github.com/",
-            "http://github.com/",
-            "git@github.com:",
+        # Check for common Git URL patterns (supports custom GitLab instances)
+        valid_patterns = [
+            "https://",
+            "http://",
+            "git@",
         ]
         
-        if not any(v.startswith(prefix) for prefix in valid_prefixes):
+        if not any(v.startswith(prefix) for prefix in valid_patterns):
             raise ValueError(
-                "Invalid GitHub URL. Expected format: https://github.com/user/repo"
+                "Invalid Git URL. Must start with https://, http://, or git@"
             )
+        
+        # Additional check: should contain a domain and path
+        if "://" in v:
+            # HTTPS/HTTP URL
+            if not ("/" in v.split("://")[1]):
+                raise ValueError("Invalid Git URL. Missing repository path")
+        elif v.startswith("git@"):
+            # SSH URL
+            if ":" not in v:
+                raise ValueError("Invalid Git SSH URL. Expected format: git@host:user/repo")
         
         return v
     
@@ -55,6 +75,7 @@ class GitIngestRequest(BaseModel):
                 {
                     "repo_url": "https://github.com/user/flutter-app",
                     "branch": "main",
+                    "context_description": "Flutter mobile app for team collaboration",
                 }
             ]
         }

@@ -107,6 +107,22 @@ class Settings(BaseSettings):
         description="Logging level",
     )
 
+    # ================================
+    # GitLab Integration
+    # ================================
+    gitlab_url: str = Field(
+        default="https://gitlab.com",
+        description="GitLab instance URL",
+    )
+    gitlab_token: str = Field(
+        default="",
+        description="GitLab personal access token",
+    )
+    gitlab_verify_ssl: bool = Field(
+        default=True,
+        description="Verify SSL certificates for GitLab API calls",
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:
