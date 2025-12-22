@@ -102,3 +102,4 @@ OLLAMA_MODEL=llama2
 # 4. Chạy
 python main.py
 ```
+# Test MR 1 - Feature A
