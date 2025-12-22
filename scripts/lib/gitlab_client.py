@@ -149,6 +149,25 @@ class GitLabClient:
         except Exception:
             return None
 
+    async def get_mr_for_commit(
+        self,
+        repo_url: str,
+        commit_sha: str,
+        timeout: int = 10,
+    ) -> Optional[Dict]:
+        """
+        Alias for find_mr_by_commit (Phase 3.5.1 compatibility).
+        
+        Args:
+            repo_url: Repository URL
+            commit_sha: Commit SHA to search for
+            timeout: Request timeout
+            
+        Returns:
+            MR dict or None if not found
+        """
+        return await self.find_mr_by_commit(repo_url, commit_sha, timeout)
+
     async def get_update_details(
         self,
         repo_url: str,
@@ -244,3 +263,130 @@ class GitLabClient:
             return "RENAMED"
         else:
             return "MODIFIED"
+
+    async def analyze_multi_mr_context(
+        self,
+        repo_url: str,
+        from_commit: str,
+        to_commit: str,
+        max_concurrent: int = 10,
+    ) -> Dict:
+        """
+        Analyze updates and build Multi-MR context mapping (Phase 3.5.1).
+        
+        Fetches all commits in range, maps each to its MR, and builds
+        per-file context mapping for accurate metadata injection.
+        
+        Args:
+            repo_url: Repository URL
+            from_commit: Base commit SHA (local/old)
+            to_commit: Head commit SHA (remote/new)
+            max_concurrent: Max concurrent API requests (anti-DDOS)
+            
+        Returns:
+            Dict with mr_map, file_context_map, shared_files, stats
+        """
+        import asyncio
+        
+        # Step 1: Get commit comparison data
+        compare_data = await self.compare_commits(repo_url, from_commit, to_commit)
+        
+        if not compare_data or not compare_data.get("commits"):
+            return {
+                "mr_map": {},
+                "file_context_map": {},
+                "shared_files": [],
+                "total_commits": 0,
+                "total_files": 0,
+            }
+        
+        commits = compare_data.get("commits", [])
+        diffs = compare_data.get("diffs", [])
+        
+        # Build file list from diffs
+        all_files = {}
+        for diff in diffs:
+            file_path = diff.get("new_path") or diff.get("old_path")
+            if file_path:
+                all_files[file_path] = self._get_file_status(diff)
+        
+        # Step 2: Parallel fetch MR for each commit (with Semaphore)
+        semaphore = asyncio.Semaphore(max_concurrent)
+        mr_cache: Dict[int, Dict] = {}  # MR iid -> MR data
+        commit_to_mr: Dict[str, Optional[int]] = {}  # commit sha -> MR iid
+        
+        async def fetch_mr_for_commit(commit: Dict) -> None:
+            commit_sha = commit.get("id", "")
+            async with semaphore:
+                mr_data = await self.find_mr_by_commit(repo_url, commit_sha)
+                if mr_data:
+                    mr_iid = mr_data.get("iid")
+                    commit_to_mr[commit_sha] = mr_iid
+                    
+                    if mr_iid not in mr_cache:
+                        author = mr_data.get("author", {})
+                        mr_cache[mr_iid] = {
+                            "iid": mr_iid,
+                            "title": mr_data.get("title", "Unknown"),
+                            "author": author.get("username", "unknown") if isinstance(author, dict) else str(author),
+                            "web_url": mr_data.get("web_url", ""),
+                            "files": set(),
+                            "commits": [],
+                        }
+                    
+                    mr_cache[mr_iid]["commits"].append(commit_sha[:12])
+                else:
+                    commit_to_mr[commit_sha] = None
+        
+        await asyncio.gather(*[fetch_mr_for_commit(c) for c in commits])
+        
+        # Step 3: Map files to MRs
+        # Due to API limitation, we use diff-level mapping
+        # Each file in the diff is associated with ALL MRs that touched it
+        
+        file_to_mrs: Dict[str, set] = {fp: set() for fp in all_files.keys()}
+        
+        # For each commit, get its files and associate with its MR
+        for commit in commits:
+            commit_sha = commit.get("id", "")
+            mr_iid = commit_to_mr.get(commit_sha)
+            
+            if mr_iid:
+                # Associate all files in this commit's diff with this MR
+                # (simplified: we use the overall diff, not per-commit diff)
+                for file_path in all_files.keys():
+                    file_to_mrs[file_path].add(mr_iid)
+                    mr_cache[mr_iid]["files"].add(file_path)
+        
+        # Step 4: Build file_context_map
+        file_context_map = {}
+        shared_files = []
+        
+        for file_path, mr_iids in file_to_mrs.items():
+            contexts = []
+            for mr_iid in sorted(mr_iids):
+                if mr_iid in mr_cache:
+                    mr = mr_cache[mr_iid]
+                    contexts.append(f"MR!{mr_iid}: {mr['title']}")
+            
+            if contexts:
+                file_context_map[file_path] = contexts
+            
+            if len(mr_iids) > 1:
+                shared_files.append(file_path)
+        
+        # Convert sets to lists for JSON serialization
+        mr_map = {}
+        for mr_iid, mr_data in mr_cache.items():
+            mr_map[mr_iid] = {
+                **mr_data,
+                "files": list(mr_data["files"]),
+            }
+        
+        return {
+            "mr_map": mr_map,
+            "file_context_map": file_context_map,
+            "shared_files": shared_files,
+            "total_commits": len(commits),
+            "total_files": len(all_files),
+        }

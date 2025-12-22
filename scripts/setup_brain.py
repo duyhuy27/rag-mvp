@@ -27,6 +27,7 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from rich.table import Table
+from rich.tree import Tree
 
 # Add project root to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -42,6 +43,7 @@ from app.schemas.repo_status import (
 from scripts.lib.env_checker import check_env_file, interactive_setup, load_env
 from scripts.lib.gitlab_client import GitLabClient
 from scripts.lib.remote_sensor import check_remote_commit, extract_repo_name
+from scripts.lib.update_analyzer import UpdateAnalyzer, UpdateAnalysisResult
 
 # Configure logging
 logging.basicConfig(
@@ -346,6 +348,91 @@ class TeamBrainDashboard:
             padding=(1, 2),
         )
 
+    def render_knowledge_tree(
+        self,
+        analysis: UpdateAnalysisResult,
+        repo_name: str,
+        branch: str,
+    ) -> Tree:
+        """
+        Render Rich Tree visualization of pending changes (Phase 3.5.1).
+        
+        Displays MR-centric view with file grouping and shared file highlighting.
+        
+        Example output:
+            📦 PENDING INGESTION: my-project/develop
+            ├── 📂 MR !1: Feature Login (Author: dev1)
+            │   ├── 📄 lib/login.dart
+            │   └── 📄 lib/auth.dart (⚠️ Shared)
+            └── 📂 MR !2: Fix Bug (Author: dev2)
+                └── 📄 lib/auth.dart (⚠️ Shared)
+        
+        Args:
+            analysis: UpdateAnalysisResult from UpdateAnalyzer.
+            repo_name: Repository name.
+            branch: Branch name.
+            
+        Returns:
+            Rich Tree object for console.print().
+        """
+        # Root node
+        tree = Tree(
+            f"[bold green]📦 PENDING INGESTION: {repo_name}/{branch}[/bold green]\n"
+            f"[dim]({analysis.total_commits} commits, {analysis.total_files} files)[/dim]"
+        )
+        
+        # Group by MR
+        for mr_iid in sorted(analysis.mr_map.keys()):
+            mr = analysis.mr_map[mr_iid]
+            
+            # MR branch
+            mr_branch = tree.add(
+                f"[bold cyan]📂 MR !{mr.iid}: {mr.title}[/bold cyan]\n"
+                f"[dim](Author: @{mr.author}, {len(mr.files)} files)[/dim]"
+            )
+            
+            # Files under this MR
+            for file_path in sorted(mr.files):
+                is_shared = file_path in analysis.shared_files
+                
+                if is_shared:
+                    mr_branch.add(
+                        f"📄 {file_path} [yellow](⚠️ Shared Context)[/yellow]"
+                    )
+                else:
+                    mr_branch.add(f"📄 {file_path}")
+        
+        # Orphan commits (direct push)
+        if analysis.orphan_commits:
+            orphan_branch = tree.add(
+                f"[dim]📂 Direct Push: {len(analysis.orphan_commits)} commit(s)[/dim]"
+            )
+            
+            # Collect unique files from orphan commits
+            orphan_files: set = set()
+            for commit in analysis.orphan_commits:
+                orphan_files.update(commit.files)
+            
+            for file_path in sorted(orphan_files):
+                orphan_branch.add(f"📄 {file_path}")
+        
+        # Summary panel for shared files
+        if analysis.shared_files:
+            shared_branch = tree.add(
+                f"[bold yellow]⚠️ SHARED FILES ({len(analysis.shared_files)})[/bold yellow]\n"
+                f"[dim]Files modified by multiple MRs:[/dim]"
+            )
+            
+            for file_path in sorted(analysis.shared_files):
+                contexts = analysis.file_context_map.get(file_path, [])
+                context_str = " | ".join(contexts)
+                shared_branch.add(
+                    f"📄 {file_path}\n"
+                    f"[dim]   Context: {context_str}[/dim]"
+                )
+        
+        return tree
+
 
     async def trigger_ingestion(
         self,
@@ -353,6 +440,7 @@ class TeamBrainDashboard:
         default_branch: str,
         context_description: str,
         gitlab_token: str,
+        file_context_map: Optional[Dict[str, List[str]]] = None,
     ) -> Dict:
         """
         Trigger Git ingestion via Team Brain API.
@@ -360,8 +448,9 @@ class TeamBrainDashboard:
         Args:
             repo_url: Repository HTTP URL.
             default_branch: Default branch name.
-            context_description: Context description for metadata.
+            context_description: Context description for metadata (fallback).
             gitlab_token: GitLab access token.
+            file_context_map: Optional per-file context mapping (Phase 3.5.1).
 
         Returns:
             API response dictionary.
@@ -391,6 +480,14 @@ class TeamBrainDashboard:
             "clone_url": clone_url,
             "context_description": context_description,
         }
+        
+        # Phase 3.5.1: Add per-file context map if available
+        if file_context_map:
+            # Convert List[str] to joined string for API
+            payload["file_context_map"] = {
+                path: " | ".join(contexts)
+                for path, contexts in file_context_map.items()
+            }
 
         try:
             response = await self.client.post("/api/v1/ingest/git", json=payload)
@@ -490,14 +587,61 @@ class TeamBrainDashboard:
                 r for r in selectable_repos if r.repo_info.repo_name == repo_name
             )
 
-            # Show pending changes for UPDATE repos
-            details = None
+            # Phase 3.5.1: Multi-MR Analysis for UPDATE repos
+            analysis_result = None
+            file_context_map = None
+            
             if result.status == RepoStatus.UPDATE:
                 console.print()
-                console.print("[cyan]Fetching update details from GitLab...[/cyan]")
-                details = await self.fetch_update_details(result)
-                console.print(self.render_pending_changes_panel(result, details))
-                console.print()
+                console.print("[cyan]🔍 Analyzing Multi-MR context...[/cyan]")
+                
+                # Fetch detailed analysis with per-file MR mapping
+                try:
+                    analysis_result = await self.gitlab_client.analyze_multi_mr_context(
+                        repo_url=result.repo_info.repo_url,
+                        from_commit=result.local_commit,
+                        to_commit=result.remote_commit,
+                    )
+                    
+                    if analysis_result.get("mr_map"):
+                        # Build UpdateAnalysisResult for tree rendering
+                        from scripts.lib.update_analyzer import MRContext, UpdateAnalysisResult
+                        
+                        analysis = UpdateAnalysisResult(
+                            total_commits=analysis_result.get("total_commits", 0),
+                            total_files=analysis_result.get("total_files", 0),
+                            shared_files=set(analysis_result.get("shared_files", [])),
+                            file_context_map=analysis_result.get("file_context_map", {}),
+                        )
+                        
+                        # Populate mr_map
+                        for mr_iid, mr_data in analysis_result.get("mr_map", {}).items():
+                            analysis.mr_map[int(mr_iid)] = MRContext(
+                                iid=mr_data.get("iid", 0),
+                                title=mr_data.get("title", "Unknown"),
+                                author=mr_data.get("author", "unknown"),
+                                web_url=mr_data.get("web_url", ""),
+                                files=set(mr_data.get("files", [])),
+                                commits=mr_data.get("commits", []),
+                            )
+                        
+                        # Render Knowledge Tree
+                        console.print()
+                        console.print(self.render_knowledge_tree(analysis, repo_name, result.repo_info.branch))
+                        console.print()
+                        
+                        # Store file_context_map for ingestion
+                        file_context_map = analysis_result.get("file_context_map", {})
+                    else:
+                        # Fallback to old panel if no MR found
+                        console.print("[yellow]⚠️ No MR mapping found, using fallback view[/yellow]")
+                        details = await self.fetch_update_details(result)
+                        console.print(self.render_pending_changes_panel(result, details))
+                        
+                except Exception as e:
+                    logger.warning(f"Multi-MR analysis failed: {e}, falling back to simple view")
+                    details = await self.fetch_update_details(result)
+                    console.print(self.render_pending_changes_panel(result, details))
 
             # Prompt for context description (only for NEW repos)
             console.print(f"\n[bold]Repository:[/bold] {repo_name}")
@@ -513,16 +657,22 @@ class TeamBrainDashboard:
                     console.print("[yellow]Skipping this repository[/yellow]")
                     continue
             else:
-                # UPDATE repo - use MR info as context for smarter RAG
-                if details and details.mr_info:
-                    mr = details.mr_info
-                    context = f"MR !{mr.iid}: {mr.title}"
-                    # Add description if available (not in current schema but could be added)
+                # UPDATE repo - auto-generate context from analysis
+                if file_context_map:
+                    # Use multi-MR context (will be per-file)
+                    mr_titles = set()
+                    for contexts in file_context_map.values():
+                        mr_titles.update(contexts)
+                    context = " | ".join(sorted(mr_titles)[:3])  # Limit to 3 MRs for fallback
+                    console.print(f"[dim]Context (Multi-MR): {context}[/dim]")
+                elif analysis_result and analysis_result.get("mr_map"):
+                    # Single MR fallback
+                    first_mr = list(analysis_result["mr_map"].values())[0]
+                    context = f"MR !{first_mr['iid']}: {first_mr['title']}"
                     console.print(f"[dim]Context: {context}[/dim]")
                 else:
-                    # Fallback if no MR found
-                    commit_msg = details.commits[0].message if details and details.commits else "incremental update"
-                    context = f"Update: {commit_msg}"
+                    # Ultimate fallback
+                    context = "Incremental update"
                     console.print(f"[dim]Context: {context}[/dim]")
 
             ingestion_queue.append({
@@ -530,6 +680,7 @@ class TeamBrainDashboard:
                 "url": result.repo_info.repo_url,
                 "branch": result.repo_info.branch,
                 "context": context,
+                "file_context_map": file_context_map,  # Phase 3.5.1
             })
 
         if not ingestion_queue:
@@ -590,6 +741,7 @@ class TeamBrainDashboard:
                         default_branch=item["branch"],
                         context_description=item["context"],
                         gitlab_token=gitlab_token,
+                        file_context_map=item.get("file_context_map"),  # Phase 3.5.1
                     )
 
                     results["success"].append({

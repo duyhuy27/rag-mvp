@@ -38,6 +38,11 @@ class GitIngestRequest(BaseModel):
         description="High-level description of the repository's purpose/domain for RAG context",
         examples=["Mobile application for e-commerce", "Backend API for payment processing"],
     )
+    file_context_map: Optional[Dict[str, str]] = Field(
+        default=None,
+        description="Phase 3.5.1: Per-file context mapping (file_path -> MR context string)",
+        examples=[{"lib/login.dart": "MR!1: Feature Login | MR!3: Hotfix Auth"}],
+    )
     
     @field_validator("repo_url")
     @classmethod

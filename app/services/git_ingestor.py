@@ -804,14 +804,14 @@ class GitIngestor:
             
             # Get client and search for matching points
             client = vector_service.client
-            collection_name = vector_service.collection_name
+            collection_name = vector_service.settings.collection_name  # FIX: use settings
             
             # Scroll through all matching points
             points_to_delete = []
             offset = None
             
             while True:
-                scroll_result = client.scroll(
+                scroll_result = await client.scroll(
                     collection_name=collection_name,
                     scroll_filter=qdrant_filter,
                     limit=100,
@@ -831,7 +831,7 @@ class GitIngestor:
             
             # Delete points
             if points_to_delete:
-                client.delete(
+                await client.delete(
                     collection_name=collection_name,
                     points_selector=points_to_delete,
                 )
@@ -855,6 +855,7 @@ class GitIngestor:
         branch: str,
         clone_url: Optional[str] = None,
         context_description: Optional[str] = None,
+        file_context_map: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
         Smart incremental ingestion with automatic mode detection.
@@ -870,7 +871,8 @@ class GitIngestor:
             repo_url: Repository URL.
             branch: Branch to process.
             clone_url: Optional authenticated clone URL (GitLab Enterprise).
-            context_description: Optional context metadata.
+            context_description: Optional context metadata (fallback).
+            file_context_map: Phase 3.5.1 per-file context mapping.
             
         Returns:
             Dict with statistics (mode, files_processed, chunks_added, chunks_deleted).
@@ -1138,8 +1140,12 @@ class GitIngestor:
                     base_metadata["dart_type"] = dart_type
                     self._stats["dart_files_processed"] += 1
                 
-                # Add context description if provided
-                if context_description:
+                # Phase 3.5.1: Per-file context mapping (priority over global context)
+                if file_context_map and file_path in file_context_map:
+                    # Use per-file context from Multi-MR analysis
+                    base_metadata["context_description"] = file_context_map[file_path]
+                elif context_description:
+                    # Fallback to global context description
                     base_metadata["context_description"] = context_description
                 
                 # Create chunks
@@ -1418,6 +1424,7 @@ async def run_git_ingestion(
     task_id: Optional[str] = None,
     clone_url: Optional[str] = None,
     context_description: Optional[str] = None,
+    file_context_map: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Run git ingestion as a background task (Phase 3: Smart Mode).
@@ -1430,7 +1437,8 @@ async def run_git_ingestion(
         branch: Branch to clone.
         task_id: Optional task ID for tracking.
         clone_url: Optional authenticated clone URL (GitLab Enterprise).
-        context_description: Optional context metadata for RAG.
+        context_description: Optional context metadata for RAG (fallback).
+        file_context_map: Phase 3.5.1 per-file context mapping.
         
     Returns:
         Dict with ingestion results and mode stats.
@@ -1473,6 +1481,7 @@ async def run_git_ingestion(
             branch=branch,
             clone_url=clone_url,
             context_description=context_description,
+            file_context_map=file_context_map,  # Phase 3.5.1
         )
         
         # Calculate duration

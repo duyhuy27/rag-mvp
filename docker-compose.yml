@@ -49,6 +49,8 @@ services:
       - ./scripts:/app/scripts
       # Phase 3.5: Mount tests for verification
       - ./tests:/app/tests
+      # Phase 3.5: Mount .env file (read-only)
+      - ./.env:/app/.env:ro
     environment:
       # Qdrant Connection (use service name in bridge network)
       - QDRANT_URL=http://qdrant:6333
