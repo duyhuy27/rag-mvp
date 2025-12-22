@@ -72,6 +72,10 @@ repos/
 *.log
 logs/
 
+# Activity Logs (Audit Trail - Phase 3.5)
+data/activity_log.jsonl
+data/activity_log.*.jsonl
+
 # ================================
 # Docker
 # ================================

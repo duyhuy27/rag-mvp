@@ -22,6 +22,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from langchain.text_splitter import Language, RecursiveCharacterTextSplitter
 
+from app.core.activity_logger import ActivityLogger
+from app.schemas.activity_log import ActivityAction, ActivityStatus
 from app.services.embedding_service import EmbeddingService, get_embedding_service
 from app.services.vector_store import VectorService, get_vector_service
 
@@ -285,6 +287,7 @@ class GitIngestor:
         self._vector_service = vector_service
         self._embedding_service = embedding_service
         self._state_manager = state_manager  # NEW
+        self._activity_logger = ActivityLogger()  # NEW: Phase 3.5
         self.task_id: str = str(uuid.uuid4())
         
         # Statistics for logging
@@ -1432,19 +1435,35 @@ async def run_git_ingestion(
     Returns:
         Dict with ingestion results and mode stats.
     """
+    import time
     from app.core.state_manager import StateManager
     
+    # Initialize components
     ingestor = GitIngestor(
         state_manager=StateManager(),  # Singleton instance
     )
+    activity_logger = ActivityLogger()  # Singleton instance
     
     if task_id:
         ingestor.task_id = task_id
+    
+    repo_name = GitIngestor.extract_repo_name(repo_url)
+    start_time = time.time()
     
     logger.info(
         "Starting smart git ingestion: %s (branch: %s)",
         repo_url,
         branch,
+    )
+    
+    # Log check update start
+    activity_logger.log(
+        action=ActivityAction.CHECK_UPDATE,
+        repo_name=repo_name,
+        branch=branch,
+        status=ActivityStatus.SUCCESS,
+        details="Checking for updates...",
+        duration_ms=0,
     )
     
     try:
@@ -1456,28 +1475,70 @@ async def run_git_ingestion(
             context_description=context_description,
         )
         
+        # Calculate duration
+        duration_ms = int((time.time() - start_time) * 1000)
+        mode = result["mode"]
+        
         logger.info(
             "Git ingestion completed: mode=%s, files=%d, +%d chunks, -%d chunks",
-            result["mode"],
+            mode,
             result["files_processed"],
             result["chunks_added"],
             result["chunks_deleted"],
         )
         
+        # Map mode to action
+        action_map = {
+            "full": ActivityAction.INGEST_FULL,
+            "incremental": ActivityAction.INGEST_INCREMENTAL,
+            "skipped": ActivityAction.INGEST_SKIPPED,
+        }
+        action = action_map.get(mode, ActivityAction.ERROR)
+        
+        # Build details message
+        if mode == "skipped":
+            details = "No changes detected (same commit hash)"
+        else:
+            details = f"Processed {result['files_processed']} files, +{result['chunks_added']} chunks, -{result['chunks_deleted']} chunks"
+        
+        # Log success
+        activity_logger.log(
+            action=action,
+            repo_name=repo_name,
+            branch=branch,
+            status=ActivityStatus.SUCCESS,
+            details=details,
+            duration_ms=duration_ms,
+        )
+        
         return {
             "task_id": task_id or ingestor.task_id,
             "status": "completed",
-            "repo_name": GitIngestor.extract_repo_name(repo_url),
+            "repo_name": repo_name,
             "branch": branch,
             **result,  # Include mode, files_processed, chunks_added, chunks_deleted, message
         }
     
     except Exception as e:
+        # Calculate duration
+        duration_ms = int((time.time() - start_time) * 1000)
+        
         logger.error("Git ingestion failed: %s", str(e))
+        
+        # Log failure
+        activity_logger.log(
+            action=ActivityAction.ERROR,
+            repo_name=repo_name,
+            branch=branch,
+            status=ActivityStatus.FAILED,
+            details=f"Error: {str(e)}",
+            duration_ms=duration_ms,
+        )
+        
         return {
             "task_id": task_id or ingestor.task_id,
             "status": "failed",
-            "repo_name": GitIngestor.extract_repo_name(repo_url),
+            "repo_name": repo_name,
             "branch": branch,
             "error": str(e),
         }

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Team Brain Setup CLI Tool.
+Team Brain Command Center (Phase 3.5).
 
-Interactive command-line interface for bulk GitLab repository ingestion.
-Provides a guided workflow for:
-1. Browsing GitLab group projects
-2. Selecting repositories to ingest
-3. Adding context descriptions for each project
-4. Triggering batch ingestion
+Interactive CLI Dashboard for GitLab repository management and monitoring.
+Features:
+- Real-time repository status monitoring (via git ls-remote)
+- Activity audit trail display
+- Interactive batch ingestion workflow
+- Environment validation and onboarding
 
 Usage:
     python scripts/setup_brain.py
@@ -16,20 +16,33 @@ Usage:
 import asyncio
 import logging
 import sys
+from datetime import datetime
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import httpx
 import questionary
 from rich.console import Console
+from rich.live import Live
+from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from rich.table import Table
+
+# Add project root to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from app.core.activity_logger import ActivityLogger
+from app.core.state_manager import StateManager
+from app.schemas.repo_status import RepoInfo, RepoStatus, RepoStatusResult
+from scripts.lib.env_checker import check_env_file, interactive_setup, load_env
+from scripts.lib.remote_sensor import check_remote_commit, extract_repo_name
 
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
-logger =logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 # Rich console for beautiful output
 console = Console()
@@ -38,18 +51,20 @@ console = Console()
 API_BASE_URL = "http://localhost:8000"
 
 
-class TeamBrainCLI:
-    """Interactive CLI for Team Brain setup."""
+class TeamBrainDashboard:
+    """Interactive CLI Dashboard for Team Brain management."""
 
     def __init__(self, api_base_url: str = API_BASE_URL):
         """
-        Initialize the CLI tool.
+        Initialize the dashboard.
 
         Args:
             api_base_url: Base URL of the Team Brain API.
         """
         self.api_base_url = api_base_url
         self.client: Optional[httpx.AsyncClient] = None
+        self.state_manager = StateManager()
+        self.activity_logger = ActivityLogger()
 
     async def __aenter__(self):
         """Async context manager entry."""
@@ -61,37 +76,140 @@ class TeamBrainCLI:
         if self.client:
             await self.client.aclose()
 
-    async def fetch_gitlab_projects(self, group_id: int) -> List[Dict]:
+    def display_banner(self):
+        """Display welcome banner."""
+        banner = """
+╔══════════════════════════════════════════════════════════════╗
+║          🧠 TEAM BRAIN COMMAND CENTER v3.5                    ║
+╚══════════════════════════════════════════════════════════════╝
         """
-        Fetch projects from GitLab group via Team Brain API.
+        console.print(banner, style="bold cyan")
+
+    async def check_remote_updates(
+        self, repos: List[Dict[str, str]]
+    ) -> List[RepoStatusResult]:
+        """
+        Check remote status for all repos concurrently.
 
         Args:
-            group_id: GitLab group ID.
+            repos: List of repo dicts with url, branch, name.
 
         Returns:
-            List of project dictionaries.
-
-        Raises:
-            Exception: If API call fails.
+            List of RepoStatusResult with detected status.
         """
-        console.print(f"\n[cyan]Fetching projects from GitLab group {group_id}...[/cyan]")
+        console.print("\n[cyan]Scanning remote repositories...[/cyan]")
 
-        try:
-            response = await self.client.get(f"/api/v1/gitlab/groups/{group_id}/projects")
-            response.raise_for_status()
+        results = []
 
-            data = response.json()
-            projects = data.get("projects", [])
+        for repo in repos:
+            repo_url = repo["url"]
+            branch = repo["branch"]
+            repo_name = repo["name"]
 
-            console.print(f"[green]✓[/green] Found {len(projects)} projects")
-            return projects
+            # Get remote commit hash
+            remote_commit = await check_remote_commit(repo_url, branch, timeout=5)
 
-        except httpx.HTTPStatusError as e:
-            console.print(f"[red]✗[/red] HTTP error: {e.response.status_code}")
-            raise
-        except Exception as e:
-            console.print(f"[red]✗[/red] Failed to fetch projects: {e}")
-            raise
+            # Get local state
+            local_state = self.state_manager.get_state(repo_url, branch)
+            local_commit = local_state.last_commit_hash if local_state else None
+
+            # Determine status
+            if remote_commit is None:
+                status = RepoStatus.ERROR
+                error_msg = "Failed to fetch remote commit"
+            elif local_commit is None:
+                status = RepoStatus.NEW
+                error_msg = None
+            elif remote_commit != local_commit:
+                status = RepoStatus.UPDATE
+                error_msg = None
+            else:
+                status = RepoStatus.SYNCED
+                error_msg = None
+
+            results.append(
+                RepoStatusResult(
+                    repo_info=RepoInfo(
+                        repo_url=repo_url,
+                        branch=branch,
+                        repo_name=repo_name,
+                    ),
+                    status=status,
+                    remote_commit=remote_commit,
+                    local_commit=local_commit,
+                    error_message=error_msg,
+                )
+            )
+
+        return results
+
+    def render_status_table(self, statuses: List[RepoStatusResult]) -> Table:
+        """
+        Render repository status table.
+
+        Args:
+            statuses: List of repo status results.
+
+        Returns:
+            Rich Table object.
+        """
+        table = Table(title="📊 Repository Status")
+        table.add_column("Project", style="cyan", no_wrap=True)
+        table.add_column("Branch", style="yellow")
+        table.add_column("Status", justify="center")
+        table.add_column("Last Synced", style="dim")
+
+        for result in statuses:
+            repo_name = result.repo_info.repo_name
+            branch = result.repo_info.branch
+            status = result.status.value
+
+            # Format last synced time
+            local_state = self.state_manager.get_state(
+                result.repo_info.repo_url,
+                result.repo_info.branch,
+            )
+
+            if local_state and local_state.last_updated_at:
+                last_synced = local_state.last_updated_at.strftime("%Y-%m-%d %H:%M")
+            else:
+                last_synced = "Never"
+
+            table.add_row(repo_name, branch, status, last_synced)
+
+        return table
+
+    def render_history_panel(self) -> Panel:
+        """
+        Render recent activity panel.
+
+        Returns:
+            Rich Panel with recent logs.
+        """
+        recent_logs = self.activity_logger.get_recent_logs(count=5)
+
+        if not recent_logs:
+            content = "[dim]No activity logged yet.[/dim]"
+        else:
+            lines = []
+            for log in recent_logs:
+                timestamp = log.timestamp.strftime("%H:%M")
+                action = log.action.value
+                repo = log.repo_name
+                branch = log.branch
+                status = log.status.value
+                duration_s = log.duration_ms / 1000.0
+
+                line = f"• [{timestamp}] {action} {repo}/{branch} → {status} ({duration_s:.1f}s)"
+                lines.append(line)
+
+            content = "\n".join(lines)
+
+        return Panel(
+            content,
+            title="📜 Recent Activity (Last 5 Actions)",
+            border_style="dim",
+        )
 
     async def trigger_ingestion(
         self,
@@ -111,12 +229,8 @@ class TeamBrainCLI:
 
         Returns:
             API response dictionary.
-
-        Raises:
-            Exception: If API call fails.
         """
         # Prepare authenticated clone URL
-        # Format: https://oauth2:TOKEN@gitlab.com/path.git
         from urllib.parse import urlparse, urlunparse
 
         parsed = urlparse(repo_url)
@@ -124,14 +238,16 @@ class TeamBrainCLI:
         if parsed.port:
             clone_netloc += f":{parsed.port}"
 
-        clone_url = urlunparse((
-            parsed.scheme,
-            clone_netloc,
-            parsed.path,
-            parsed.params,
-            parsed.query,
-            parsed.fragment,
-        ))
+        clone_url = urlunparse(
+            (
+                parsed.scheme,
+                clone_netloc,
+                parsed.path,
+                parsed.params,
+                parsed.query,
+                parsed.fragment,
+            )
+        )
 
         payload = {
             "repo_url": repo_url,
@@ -144,7 +260,6 @@ class TeamBrainCLI:
             response = await self.client.post("/api/v1/ingest/git", json=payload)
             response.raise_for_status()
             return response.json()
-
         except httpx.HTTPStatusError as e:
             console.print(f"[red]✗[/red] HTTP error: {e.response.status_code}")
             raise
@@ -152,105 +267,135 @@ class TeamBrainCLI:
             console.print(f"[red]✗[/red] Ingestion trigger failed: {e}")
             raise
 
-    async def run_interactive_workflow(self):
-        """Run the interactive ingestion workflow."""
-        console.print("\n[bold cyan]🧠 Team Brain Setup - GitLab Batch Ingestion[/bold cyan]\n")
+    async def run(self):
+        """Run the interactive dashboard workflow."""
+        self.display_banner()
 
-        # Step 1: Input GitLab Group ID
-        group_id_str = await questionary.text(
-            "Enter GitLab Group ID:",
-            validate=lambda x: x.isdigit() or "Please enter a valid numeric ID",
+        # Step 0: Check environment
+        if not check_env_file():
+            console.print("[yellow]⚠️  Environment file (.env) not found.[/yellow]\n")
+            setup_ok = await interactive_setup()
+            if not setup_ok:
+                return
+            console.print("[yellow]Please run the dashboard again after setup.[/yellow]")
+            return
+
+        # Load environment
+        if not load_env():
+            console.print("[red]Failed to load environment variables.[/red]")
+            return
+
+        # Step 1: Load all repo states
+        all_states = self.state_manager.get_all_states()
+
+        if not all_states:
+            console.print("\n[yellow]No repositories ingested yet.[/yellow]")
+            console.print("[dim]Use the GitLab Group ingestion workflow first:[/dim]")
+            console.print("[dim]  curl -X POST http://localhost:8000/api/v1/ingest/git ...[/dim]\n")
+            return
+
+        # Extract repo info from states
+        repos = []
+        for repo_key, state in all_states.items():
+            repos.append({
+                "url": state.repo_url,
+                "branch": state.branch,
+                "name": extract_repo_name(state.repo_url),
+            })
+
+        # Step 2: Check remote updates
+        statuses = await self.check_remote_updates(repos)
+
+        # Step 3: Render dashboard
+        console.print()
+        console.print(self.render_status_table(statuses))
+        console.print()
+        console.print(self.render_history_panel())
+        console.print()
+
+        # Step 4: Interactive selection (pre-select UPDATE repos)
+        update_repos = [s for s in statuses if s.status == RepoStatus.UPDATE]
+        new_repos = [s for s in statuses if s.status == RepoStatus.NEW]
+        selectable_repos = update_repos + new_repos
+
+        if not selectable_repos:
+            console.print("[green]✓ All repositories are up to date![/green]")
+            return
+
+        # Build choices with pre-selection
+        choices = []
+        for result in selectable_repos:
+            repo_name = result.repo_info.repo_name
+            branch = result.repo_info.branch
+            status = result.status.value
+            display = f"{repo_name} ({branch}) [{status}]"
+
+            # Pre-select UPDATE repos
+            if result.status == RepoStatus.UPDATE:
+                choices.append(questionary.Choice(title=display, checked=True))
+            else:
+                choices.append(questionary.Choice(title=display, checked=False))
+
+        selected = await questionary.checkbox(
+            "Select repositories to ingest (Space to toggle, Enter to confirm):",
+            choices=choices,
         ).ask_async()
 
-        if not group_id_str:
-            console.print("[yellow]Cancelled by user[/yellow]")
+        if not selected:
+            console.print("[yellow]No repositories selected. Exiting.[/yellow]")
             return
 
-        group_id = int(group_id_str)
-
-        # Step 2: Fetch projects
-        try:
-            projects = await self.fetch_gitlab_projects(group_id)
-        except Exception:
-            console.print("[red]Failed to fetch projects. Exiting.[/red]")
-            return
-
-        if not projects:
-            console.print("[yellow]No projects found in this group[/yellow]")
-            return
-
-        # Display projects table
-        table = Table(title=f"GitLab Group {group_id} Projects")
-        table.add_column("ID", style="cyan")
-        table.add_column("Name", style="green")
-        table.add_column("Default Branch", style="yellow")
-
-        for proj in projects:
-            table.add_row(
-                str(proj.get("id", "")),
-                proj.get("name", ""),
-                proj.get("default_branch", "main"),
+        # Extract selected repo infos
+        ingestion_queue = []
+        for sel_display in selected:
+            # Parse: "repo_name (branch) [STATUS]"
+            repo_name = sel_display.split(" (")[0]
+            result = next(
+                r for r in selectable_repos if r.repo_info.repo_name == repo_name
             )
 
-        console.print(table)
-
-        # Step 3: Multi-select projects
-        project_choices = [
-            f"{proj['name']} (branch: {proj.get('default_branch', 'main')})"
-            for proj in projects
-        ]
-
-        selected_names = await questionary.checkbox(
-            "Select projects to ingest (Space to select, Enter to confirm):",
-            choices=project_choices,
-        ).ask_async()
-
-        if not selected_names:
-            console.print("[yellow]No projects selected. Exiting.[/yellow]")
-            return
-
-        # Step 4: For each selected, ask for context description
-        ingestion_queue = []
-
-        for selected_idx, selected_display in enumerate(selected_names, 1):
-            # Extract project name from display string
-            project_name = selected_display.split(" (branch:")[0]
-            project_data = next(p for p in projects if p["name"] == project_name)
-
-            console.print(f"\n[bold]Project {selected_idx}/{len(selected_names)}:[/bold] {project_name}")
-
+            # Prompt for context description
+            console.print(f"\n[bold]Repository:[/bold] {repo_name}")
             context = await questionary.text(
-                f"Context description for '{project_name}':",
+                f"Context description for '{repo_name}':",
                 default="Mobile application codebase",
             ).ask_async()
 
             if context is None:
-                console.print("[yellow]Skipping this project[/yellow]")
+                console.print("[yellow]Skipping this repository[/yellow]")
                 continue
 
             ingestion_queue.append({
-                "name": project_name,
-                "repo_url": project_data.get("http_url_to_repo", ""),
-                "default_branch": project_data.get("default_branch", "main"),
-                "context_description": context,
+                "name": repo_name,
+                "url": result.repo_info.repo_url,
+                "branch": result.repo_info.branch,
+                "context": context,
             })
 
         if not ingestion_queue:
-            console.print("[yellow]No projects in queue. Exiting.[/yellow]")
+            console.print("[yellow]No repositories queued. Exiting.[/yellow]")
             return
 
-        # Step 5: Ask for GitLab token
-        gitlab_token = await questionary.password(
-            "Enter GitLab Personal Access Token (glpat-...):",
-            validate=lambda x: x.startswith("glpat") or "Token should start with 'glpat'",
-        ).ask_async()
+        # Step 5: Get GitLab token
+        import os
+
+        gitlab_token = os.getenv("GITLAB_TOKEN", "")
 
         if not gitlab_token:
-            console.print("[red]GitLab token required for cloning. Exiting.[/red]")
-            return
+            gitlab_token = await questionary.password(
+                "Enter GitLab Personal Access Token (glpat-...):",
+                validate=lambda x: x.startswith("glpat-")
+                or "Token must start with 'glpat-'",
+            ).ask_async()
+
+            if not gitlab_token:
+                console.print("[red]GitLab token required. Exiting.[/red]")
+                return
 
         # Step 6: Confirm and trigger
-        console.print(f"\n[bold yellow]Ready to ingest {len(ingestion_queue)} projects[/bold yellow]")
+        console.print(
+            f"\n[bold yellow]Ready to ingest {len(ingestion_queue)} repositories[/bold yellow]"
+        )
 
         confirm = await questionary.confirm(
             f"Start ingestion for {len(ingestion_queue)} projects?",
@@ -281,9 +426,9 @@ class TeamBrainCLI:
             for item in ingestion_queue:
                 try:
                     response = await self.trigger_ingestion(
-                        repo_url=item["repo_url"],
-                        default_branch=item["default_branch"],
-                        context_description=item["context_description"],
+                        repo_url=item["url"],
+                        default_branch=item["branch"],
+                        context_description=item["context"],
                         gitlab_token=gitlab_token,
                     )
 
@@ -292,14 +437,18 @@ class TeamBrainCLI:
                         "task_id": response.get("task_id"),
                     })
 
-                    logger.info(f"✓ Triggered: {item['name']} (task_id: {response.get('task_id')})")
+                    logger.info(
+                        "✓ Triggered: %s (task_id: %s)",
+                        item["name"],
+                        response.get("task_id"),
+                    )
 
                 except Exception as e:
                     results["failed"].append({
                         "name": item["name"],
                         "error": str(e),
                     })
-                    logger.error(f"✗ Failed: {item['name']} - {e}")
+                    logger.error("✗ Failed: %s - %s", item["name"], e)
 
                 progress.advance(task)
 
@@ -307,7 +456,9 @@ class TeamBrainCLI:
         console.print("\n[bold cyan]═══ Ingestion Summary ═══[/bold cyan]\n")
 
         if results["success"]:
-            console.print(f"[green]✓ Successfully triggered: {len(results['success'])} projects[/green]")
+            console.print(
+                f"[green]✓ Successfully triggered: {len(results['success'])} projects[/green]"
+            )
             for item in results["success"]:
                 console.print(f"  • {item['name']} → Task ID: {item['task_id']}")
 
@@ -317,20 +468,32 @@ class TeamBrainCLI:
                 console.print(f"  • {item['name']} → {item['error']}")
 
         console.print("\n[dim]Ingestion tasks are running in the background.[/dim]")
-        console.print("[dim]Check Docker logs for progress: docker-compose logs -f api[/dim]\n")
+        console.print(
+            "[dim]Check Docker logs for progress: docker-compose logs -f api[/dim]\n"
+        )
+
+        # Step 9: Auto-refresh dashboard
+        console.print("[bold]Refreshing dashboard in 3 seconds...[/bold]")
+        await asyncio.sleep(3)
+
+        # Reload and display updated table
+        console.print("\n[bold cyan]Updated Repository Status:[/bold cyan]\n")
+        statuses = await self.check_remote_updates(repos)
+        console.print(self.render_status_table(statuses))
+        console.print()
 
 
 async def main():
     """Main entry point."""
     try:
-        async with TeamBrainCLI() as cli:
-            await cli.run_interactive_workflow()
+        async with TeamBrainDashboard() as dashboard:
+            await dashboard.run()
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted by user[/yellow]")
         sys.exit(0)
     except Exception as e:
         console.print(f"\n[red]Fatal error: {e}[/red]")
-        logger.exception("Fatal error in CLI")
+        logger.exception("Fatal error in dashboard")
         sys.exit(1)
 
 

@@ -45,6 +45,10 @@ services:
       - ./app:/app/app
       # Phase 3: Mount data directory for state persistence
       - ./data:/app/data
+      # Phase 3.5: Mount scripts for CLI dashboard
+      - ./scripts:/app/scripts
+      # Phase 3.5: Mount tests for verification
+      - ./tests:/app/tests
     environment:
       # Qdrant Connection (use service name in bridge network)
       - QDRANT_URL=http://qdrant:6333
