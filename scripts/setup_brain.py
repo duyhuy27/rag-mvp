@@ -178,7 +178,11 @@ class TeamBrainDashboard:
             )
 
             if local_state and local_state.last_updated_at:
-                last_synced = local_state.last_updated_at.strftime("%Y-%m-%d %H:%M")
+                # Convert UTC to local timezone (Vietnam UTC+7)
+                from datetime import timezone, timedelta
+                vietnam_tz = timezone(timedelta(hours=7))
+                local_time = local_state.last_updated_at.replace(tzinfo=timezone.utc).astimezone(vietnam_tz)
+                last_synced = local_time.strftime("%Y-%m-%d %H:%M")
             else:
                 last_synced = "Never"
 
@@ -487,6 +491,7 @@ class TeamBrainDashboard:
             )
 
             # Show pending changes for UPDATE repos
+            details = None
             if result.status == RepoStatus.UPDATE:
                 console.print()
                 console.print("[cyan]Fetching update details from GitLab...[/cyan]")
@@ -508,9 +513,17 @@ class TeamBrainDashboard:
                     console.print("[yellow]Skipping this repository[/yellow]")
                     continue
             else:
-                # UPDATE repo - use incremental update context
-                context = f"Incremental update from MR (auto-generated)"
-                console.print(f"[dim]Context: {context}[/dim]")
+                # UPDATE repo - use MR info as context for smarter RAG
+                if details and details.mr_info:
+                    mr = details.mr_info
+                    context = f"MR !{mr.iid}: {mr.title}"
+                    # Add description if available (not in current schema but could be added)
+                    console.print(f"[dim]Context: {context}[/dim]")
+                else:
+                    # Fallback if no MR found
+                    commit_msg = details.commits[0].message if details and details.commits else "incremental update"
+                    context = f"Update: {commit_msg}"
+                    console.print(f"[dim]Context: {context}[/dim]")
 
             ingestion_queue.append({
                 "name": repo_name,
