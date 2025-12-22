@@ -90,7 +90,7 @@ class TeamBrainDashboard:
 ║          🧠 TEAM BRAIN COMMAND CENTER v3.5                    ║
 ╚══════════════════════════════════════════════════════════════╝
         """
-        console.print(banner, style="bold cyan")
+        console.print(banner, style="bold green")  # Changed from cyan to green
 
     async def check_remote_updates(
         self, repos: List[Dict[str, str]]
