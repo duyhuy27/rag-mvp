@@ -33,8 +33,14 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from app.core.activity_logger import ActivityLogger
 from app.core.state_manager import StateManager
-from app.schemas.repo_status import RepoInfo, RepoStatus, RepoStatusResult
+from app.schemas.repo_status import (
+    RepoInfo,
+    RepoStatus,
+    RepoStatusResult,
+    UpdateDetails,
+)
 from scripts.lib.env_checker import check_env_file, interactive_setup, load_env
+from scripts.lib.gitlab_client import GitLabClient
 from scripts.lib.remote_sensor import check_remote_commit, extract_repo_name
 
 # Configure logging
@@ -65,6 +71,7 @@ class TeamBrainDashboard:
         self.client: Optional[httpx.AsyncClient] = None
         self.state_manager = StateManager()
         self.activity_logger = ActivityLogger()
+        self.gitlab_client = GitLabClient()  # For fetching MR details
 
     async def __aenter__(self):
         """Async context manager entry."""
@@ -211,6 +218,131 @@ class TeamBrainDashboard:
             border_style="dim",
         )
 
+    async def fetch_update_details(
+        self, repo_result: RepoStatusResult
+    ) -> Optional[UpdateDetails]:
+        """
+        Fetch detailed update information from GitLab API.
+
+        Args:
+            repo_result: Repository status result with UPDATE status
+
+        Returns:
+            UpdateDetails with commits, files, MR info or None if error
+        """
+        if repo_result.status != RepoStatus.UPDATE:
+            return None
+
+        if not repo_result.local_commit or not repo_result.remote_commit:
+            return None
+
+        try:
+            details_dict = await self.gitlab_client.get_update_details(
+                repo_url=repo_result.repo_info.repo_url,
+                local_commit=repo_result.local_commit,
+                remote_commit=repo_result.remote_commit,
+            )
+
+            return UpdateDetails(**details_dict)
+
+        except Exception as e:
+            logger.warning(f"Failed to fetch update details: {e}")
+            return None
+
+    def render_pending_changes_panel(
+        self, repo_result: RepoStatusResult, details: Optional[UpdateDetails]
+    ) -> Panel:
+        """
+        Render pending changes panel with MR and commit details.
+
+        Args:
+            repo_result: Repository status result
+            details: Update details from GitLab API
+
+        Returns:
+            Rich Panel with pending changes information
+        """
+        repo_name = repo_result.repo_info.repo_name
+        branch = repo_result.repo_info.branch
+
+        if not details or not details.commits:
+            content = f"[yellow]⚠️  No detailed information available[/yellow]\n"
+            content += f"Local:  {repo_result.local_commit[:12] if repo_result.local_commit else 'N/A'}\n"
+            content += f"Remote: {repo_result.remote_commit[:12] if repo_result.remote_commit else 'N/A'}"
+            
+            return Panel(
+                content,
+                title=f"📋 Pending Changes: {repo_name}/{branch}",
+                border_style="yellow",
+            )
+
+        # Build content
+        lines = []
+
+        # Header
+        lines.append(f"[bold cyan]🔄 Update Detected: {branch} branch[/bold cyan]")
+        lines.append(
+            f"    Local:  {repo_result.local_commit[:12]} → Remote: {repo_result.remote_commit[:12]}\n"
+        )
+
+        # Stats
+        stats = details.stats
+        lines.append(f"[bold]📊 Changes Summary:[/bold]")
+        lines.append(f"    • {len(details.commits)} commit(s)")
+        lines.append(
+            f"    • {stats.get('total_files', 0)} file(s) changed "
+            f"(+{stats.get('insertions', 0)}, -{stats.get('deletions', 0)})\n"
+        )
+
+        # Commits
+        lines.append(f"[bold]📝 Commits:[/bold]")
+        for idx, commit in enumerate(details.commits[:5], 1):  # Show max 5
+            lines.append(f"    {idx}. {commit.sha} - {commit.message}")
+            lines.append(f"       Author: {commit.author}")
+
+        if len(details.commits) > 5:
+            remaining = len(details.commits) - 5
+            lines.append(f"    ... and {remaining} more commit(s)\n")
+        else:
+            lines.append("")
+
+        # Files
+        if details.files:
+            lines.append(f"[bold]📁 Changed Files:[/bold]")
+            for file in details.files[:10]:  # Show max 10
+                status_badge = {
+                    "NEW": "[green]NEW[/green]",
+                    "MODIFIED": "[yellow]MOD[/yellow]",
+                    "DELETED": "[red]DEL[/red]",
+                    "RENAMED": "[blue]REN[/blue]",
+                }.get(file.status, file.status)
+                
+                lines.append(f"    • {status_badge} {file.path}")
+
+            if len(details.files) > 10:
+                remaining = len(details.files) - 10
+                lines.append(f"    ... and {remaining} more file(s)\n")
+            else:
+                lines.append("")
+
+        # MR Info
+        if details.mr_info:
+            mr = details.mr_info
+            lines.append(f"[bold]🔗 Related MR:[/bold]")
+            lines.append(f"    !{mr.iid} - {mr.title}")
+            lines.append(f"    Author: @{mr.author} | Status: {mr.state}")
+            lines.append(f"    URL: {mr.web_url}")
+
+        content = "\n".join(lines)
+
+        return Panel(
+            content,
+            title=f"📋 Pending Changes: {repo_name}/{branch}",
+            border_style="cyan",
+            padding=(1, 2),
+        )
+
+
     async def trigger_ingestion(
         self,
         repo_url: str,
@@ -353,6 +485,14 @@ class TeamBrainDashboard:
             result = next(
                 r for r in selectable_repos if r.repo_info.repo_name == repo_name
             )
+
+            # Show pending changes for UPDATE repos
+            if result.status == RepoStatus.UPDATE:
+                console.print()
+                console.print("[cyan]Fetching update details from GitLab...[/cyan]")
+                details = await self.fetch_update_details(result)
+                console.print(self.render_pending_changes_panel(result, details))
+                console.print()
 
             # Prompt for context description
             console.print(f"\n[bold]Repository:[/bold] {repo_name}")

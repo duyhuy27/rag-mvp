@@ -5,8 +5,9 @@ Pydantic models for tracking repository synchronization status.
 Used by Remote Sensor to detect updates without cloning repos.
 """
 
+from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Optional, List, Dict
 
 from pydantic import BaseModel, Field
 
@@ -47,6 +48,101 @@ class RepoInfo(BaseModel):
         description="Repository display name",
         min_length=1,
     )
+
+
+# ==================================
+# Phase 3.5 Enhancement: MR Details
+# ==================================
+
+
+class CommitInfo(BaseModel):
+    """Information about a single commit."""
+
+    sha: str = Field(..., description="Short commit SHA (12 chars)")
+    message: str = Field(..., description="Commit message/title")
+    author: str = Field(..., description="Commit author name")
+    date: str = Field(..., description="Commit date (ISO format)")
+
+
+class FileChange(BaseModel):
+    """Details of a single file change."""
+
+    path: str = Field(..., description="File path")
+    status: str = Field(..., description="NEW, MODIFIED, DELETED, RENAMED")
+    insertions: int = Field(default=0, description="Lines added")
+    deletions: int = Field(default=0, description="Lines removed")
+
+
+class MRInfo(BaseModel):
+    """Merge Request information."""
+
+    iid: int = Field(..., description="MR number (internal ID)")
+    title: str = Field(..., description="MR title")
+    author: str = Field(..., description="MR author username")
+    state: str = Field(..., description="opened, closed, merged")
+    web_url: str = Field(..., description="GitLab MR URL")
+
+
+class UpdateDetails(BaseModel):
+    """
+    Detailed information about pending update.
+    
+    Fetched from GitLab API to show user what will be ingested.
+    """
+
+    commits: List[CommitInfo] = Field(
+        default_factory=list,
+        description="List of commits in the update",
+    )
+    files: List[FileChange] = Field(
+        default_factory=list,
+        description="List of changed files (max 20)",
+    )
+    mr_info: Optional[MRInfo] = Field(
+        None,
+        description="Related MR if found",
+    )
+    stats: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Overall stats (insertions, deletions, total_files)",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "commits": [
+                        {
+                            "sha": "7f85ff0fd2d4",
+                            "message": "test: Phase 3.5 sensor detection",
+                            "author": "huangan",
+                            "date": "2025-12-22T10:37:00+07:00",
+                        }
+                    ],
+                    "files": [
+                        {
+                            "path": "SENSOR_TEST.md",
+                            "status": "NEW",
+                            "insertions": 22,
+                            "deletions": 0,
+                        }
+                    ],
+                    "mr_info": {
+                        "iid": 3,
+                        "title": "feat: Phase 3.5 - Smart CLI Dashboard",
+                        "author": "huangan",
+                        "state": "merged",
+                        "web_url": "https://gitlab.com/...",
+                    },
+                    "stats": {
+                        "insertions": 22,
+                        "deletions": 0,
+                        "total_files": 1,
+                    },
+                }
+            ]
+        }
+    }
 
 
 class RepoStatusResult(BaseModel):
