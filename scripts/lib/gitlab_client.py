@@ -213,7 +213,18 @@ class GitLabClient:
         mr_info = None
         if commits:
             latest_commit_sha = compare_data["commits"][0]["id"]
-            mr_info = await self.find_mr_by_commit(repo_url, latest_commit_sha)
+            mr_data = await self.find_mr_by_commit(repo_url, latest_commit_sha)
+            
+            # Transform MR data for Pydantic model
+            if mr_data:
+                author_data = mr_data.get("author", {})
+                mr_info = {
+                    "iid": mr_data.get("iid"),
+                    "title": mr_data.get("title"),
+                    "author": author_data.get("username", "unknown") if isinstance(author_data, dict) else str(author_data),
+                    "state": mr_data.get("state"),
+                    "web_url": mr_data.get("web_url"),
+                }
 
         return {
             "commits": commits,

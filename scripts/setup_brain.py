@@ -494,16 +494,23 @@ class TeamBrainDashboard:
                 console.print(self.render_pending_changes_panel(result, details))
                 console.print()
 
-            # Prompt for context description
+            # Prompt for context description (only for NEW repos)
             console.print(f"\n[bold]Repository:[/bold] {repo_name}")
-            context = await questionary.text(
-                f"Context description for '{repo_name}':",
-                default="Mobile application codebase",
-            ).ask_async()
+            
+            if result.status == RepoStatus.NEW:
+                # New repo - ask for context
+                context = await questionary.text(
+                    f"Context description for '{repo_name}':",
+                    default="Mobile application codebase",
+                ).ask_async()
 
-            if context is None:
-                console.print("[yellow]Skipping this repository[/yellow]")
-                continue
+                if context is None:
+                    console.print("[yellow]Skipping this repository[/yellow]")
+                    continue
+            else:
+                # UPDATE repo - use incremental update context
+                context = f"Incremental update from MR (auto-generated)"
+                console.print(f"[dim]Context: {context}[/dim]")
 
             ingestion_queue.append({
                 "name": repo_name,
