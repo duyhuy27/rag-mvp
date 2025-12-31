@@ -15,7 +15,7 @@ from typing import Any, AsyncGenerator, Dict
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import chat, deps, ingest
+from app.api import chat, deps, ingest, ingest_doc, project_manager
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.services.embedding_service import (
@@ -149,6 +149,14 @@ def create_app() -> FastAPI:
         ingest.router,
         prefix="/api/v1",
         tags=["Ingestion"],
+    )
+    app.include_router(
+        project_manager.router,
+        tags=["Projects"],
+    )
+    app.include_router(
+        ingest_doc.router,
+        tags=["Document Ingestion"],
     )
 
     # ================================
