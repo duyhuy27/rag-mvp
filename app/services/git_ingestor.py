@@ -12,6 +12,7 @@ Features:
 - Automatic cleanup of temporary files
 """
 
+import hashlib  # Phase 3.6: Clone path sanitization
 import logging
 import os
 import shutil
@@ -22,9 +23,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from langchain.text_splitter import Language, RecursiveCharacterTextSplitter
 
+from scripts.local_git_analyzer import LocalGitAnalyzer
+
 from app.core.activity_logger import ActivityLogger
 from app.schemas.activity_log import ActivityAction, ActivityStatus
+from app.schemas.repo_config import RepoConfig  # NEW: Phase 3.6
 from app.services.embedding_service import EmbeddingService, get_embedding_service
+from app.services.project_service import ProjectService  # NEW: Phase 3.7.3
 from app.services.vector_store import VectorService, get_vector_service
 
 # Configure module logger
@@ -274,7 +279,8 @@ class GitIngestor:
         self,
         vector_service: Optional[VectorService] = None,
         embedding_service: Optional[EmbeddingService] = None,
-        state_manager: Optional["StateManager"] = None,  # NEW: Phase 3
+        state_manager: Optional["StateManager"] = None,  # Phase 3
+        repo_config: Optional["RepoConfig"] = None,  # NEW: Phase 3.6
     ) -> None:
         """
         Initialize the GitIngestor.
@@ -283,11 +289,13 @@ class GitIngestor:
             vector_service: Optional VectorService instance.
             embedding_service: Optional EmbeddingService instance.
             state_manager: Optional StateManager for incremental ingestion (Phase 3).
+            repo_config: Optional RepoConfig for multi-repo metadata (Phase 3.6).
         """
         self._vector_service = vector_service
         self._embedding_service = embedding_service
-        self._state_manager = state_manager  # NEW
-        self._activity_logger = ActivityLogger()  # NEW: Phase 3.5
+        self._state_manager = state_manager
+        self._repo_config = repo_config  # NEW: Phase 3.6 (repo_url, repo_category)
+        self._activity_logger = ActivityLogger()  # Phase 3.5
         self.task_id: str = str(uuid.uuid4())
         
         # Statistics for logging
@@ -318,6 +326,56 @@ class GitIngestor:
             from app.core.state_manager import StateManager
             self._state_manager = StateManager()
         return self._state_manager
+    
+    # ==================================
+    # Phase 3.7.3: Project Auto-Discovery
+    # ==================================
+    
+    def _auto_discover_project_tag(self, repo_url: str) -> Optional[str]:
+        """
+        Auto-discover project tag from repo URL using ProjectService patterns.
+        
+        Uses ProjectRegistry pattern matching to link repository to a project.
+        This enables Super App scenarios where multiple repos belong to one project.
+        
+        Args:
+            repo_url: Repository URL to match against patterns.
+            
+        Returns:
+            Project tag (str) if matched, None otherwise.
+        """
+        # Guard clause: Handle empty/None URLs
+        if not repo_url or not repo_url.strip():
+            logger.warning(
+                "⚠️ Cannot auto-discover project: repo_url is empty or None"
+            )
+            return None
+        
+        try:
+            project_service = ProjectService()
+            project = project_service.find_project_by_pattern("git", repo_url)
+            
+            if project:
+                logger.info(
+                    "🔗 Repository '%s' matched Project '%s' via pattern",
+                    repo_url,
+                    project.tag,
+                )
+                return project.tag
+            else:
+                logger.warning(
+                    "⚠️ No project pattern matches '%s'. Chunk will be un-tagged.",
+                    repo_url,
+                )
+                return None
+                
+        except Exception as e:
+            logger.warning(
+                "Failed to auto-discover project for '%s': %s",
+                repo_url,
+                str(e),
+            )
+            return None
     
     # ==================================
     # Safety Guard Functions
@@ -659,7 +717,11 @@ class GitIngestor:
         import git
         
         repo_name = self.extract_repo_name(repo_url)
-        clone_path = Path(TEMP_REPOS_DIR) / f"{repo_name}_{self.task_id[:8]}"
+        
+        # Phase 3.6: Sanitize clone path with MD5 hash + UUID for strict isolation
+        repo_hash = hashlib.md5(repo_url.encode()).hexdigest()[:12]
+        short_uuid = uuid.uuid4().hex[:6]
+        clone_path = Path(TEMP_REPOS_DIR) / f"{repo_name}_{repo_hash}_{short_uuid}"
         
         # Ensure parent directory exists
         clone_path.parent.mkdir(parents=True, exist_ok=True)
@@ -856,6 +918,7 @@ class GitIngestor:
         clone_url: Optional[str] = None,
         context_description: Optional[str] = None,
         file_context_map: Optional[Dict[str, str]] = None,
+        project_tag: Optional[str] = None,  # NEW: Phase 3.7.3
     ) -> Dict[str, Any]:
         """
         Smart incremental ingestion with automatic mode detection.
@@ -873,6 +936,7 @@ class GitIngestor:
             clone_url: Optional authenticated clone URL (GitLab Enterprise).
             context_description: Optional context metadata (fallback).
             file_context_map: Phase 3.5.1 per-file context mapping.
+            project_tag: Phase 3.7.3 explicit project tag (overrides auto-discovery).
             
         Returns:
             Dict with statistics (mode, files_processed, chunks_added, chunks_deleted).
@@ -880,6 +944,27 @@ class GitIngestor:
         repo_path: Optional[Path] = None
         repo_name = self.extract_repo_name(repo_url)
         state_manager = self._get_state_manager()
+        
+        # === Phase 3.7.3: Project Tag Resolution (Priority Logic) ===
+        # 1. User Override (Highest Priority) - use explicitly passed tag
+        final_project_tag = project_tag
+        
+        # 2. Auto-Discovery (If no override) - match from ProjectRegistry
+        if not final_project_tag:
+            final_project_tag = self._auto_discover_project_tag(repo_url)
+            if final_project_tag:
+                logger.info(
+                    "🔗 Auto-linked repo '%s' to Project '%s'",
+                    repo_url,
+                    final_project_tag,
+                )
+        
+        # 3. Fallback - log warning if still untagged
+        if not final_project_tag:
+            logger.warning(
+                "⚠️ No project matched for '%s'. Chunking as un-tagged.",
+                repo_url,
+            )
         
         try:
             # Step 1: Clone repository (full clone for git diff)
@@ -908,7 +993,56 @@ class GitIngestor:
             current_commit = self._get_current_commit_hash(repo_path)
             logger.info("Current commit: %s", current_commit[:12])
             
-            # Step 3: Get last ingested commit from state
+            # Step 2A: PHASE 3.5.3 - Local Git Intelligence (Robust Integration)
+            # Extract rich metadata (tickets, messages) from git history
+            file_context_dict: Dict[str, Dict[str, Any]] = {}
+            
+            try:
+                logger.info("🧠 Running LocalGitAnalyzer to extract git metadata...")
+                analyzer = LocalGitAnalyzer(repo_path)
+                
+                # Determine range for analysis
+                # CRITICAL: Get repo state BEFORE analysis to determine since_hash
+                repo_state = state_manager.get_state(repo_url, branch)
+                
+                if repo_state is None:
+                    # First Run → Full History Scan
+                    since_hash = None
+                    logger.info("First run detected → Analyzing full git history")
+                else:
+                    # Incremental → Analyze from last commit
+                    since_hash = repo_state.last_commit_hash
+                    logger.info(
+                        "Incremental mode → Analyzing git log %s..%s",
+                        since_hash[:8],
+                        current_commit[:8],
+                    )
+                
+                # Run analysis (non-blocking if fails)
+                file_context_map = analyzer.analyze_changes(since_hash, current_commit)
+                
+                # Convert FileContext objects to Dict for metadata injection
+                for file_path, context in file_context_map.items():
+                    file_context_dict[file_path] = {
+                        "ticket_ids": list(context.ticket_ids),  # Convert set to list
+                        "commit_messages": context.commit_messages,
+                        "intent_summary": context.to_intent_summary(),
+                    }
+                
+                logger.info(
+                    "✅ Git analysis complete: %d files with rich metadata",
+                    len(file_context_dict),
+                )
+            
+            except Exception as e:
+                # NON-BLOCKING: Log warning but continue ingestion
+                logger.warning(
+                    "⚠️ LocalGitAnalyzer failed (non-blocking): %s. Continuing without git metadata.",
+                    str(e),
+                )
+                file_context_dict = {}  # Empty dict → no metadata injection
+            
+            # Step 3: Get last ingested commit from state (re-query if needed)
             repo_state = state_manager.get_state(repo_url, branch)
             
             # DECISION TREE
@@ -919,8 +1053,10 @@ class GitIngestor:
                 # Remove .git to save space after getting commit hash
                 self.cleanup_git_folder(repo_path)
                 
-                # Run full ingest (existing logic)
-                chunks = self.walk_and_process_files(repo_path, repo_name, branch)
+                # Run full ingest (with Phase 3.5.3 metadata)
+                chunks = self.walk_and_process_files(
+                    repo_path, repo_name, branch, file_context_dict, final_project_tag
+                )
                 
                 if not chunks:
                     logger.warning("No processable files found")
@@ -1014,9 +1150,11 @@ class GitIngestor:
                     e.stderr,
                 )
                 
-                # Remove .git and run full ingest
+                # Remove .git and run full ingest (fallback mode)
                 self.cleanup_git_folder(repo_path)
-                chunks = self.walk_and_process_files(repo_path, repo_name, branch)
+                chunks = self.walk_and_process_files(
+                    repo_path, repo_name, branch, file_context_dict, final_project_tag
+                )
                 
                 if chunks:
                     embedding_service = await self._get_embedding_service()
@@ -1134,11 +1272,43 @@ class GitIngestor:
                     "language": language,
                 }
                 
+                # === Phase 3.6: Multi-Repo Infrastructure (Incremental Mode) ===
+                if self._repo_config:
+                    base_metadata["repo_url"] = self._repo_config.url
+                    base_metadata["repo_category"] = self._repo_config.category.value
+                    
+                    # Phase 3.6.1: Context Enrichment
+                    if self._repo_config.context_description:
+                        base_metadata["repo_description"] = self._repo_config.context_description
+                else:
+                    raise ValueError(
+                        "repo_url is required for incremental ingestion (Phase 3.6). "
+                        "Please provide RepoConfig to GitIngestor constructor."
+                    )
+                
+                # === Phase 3.7.3: Project Tag Injection (Incremental Mode) ===
+                if final_project_tag:
+                    base_metadata["project_tag"] = final_project_tag
+                
                 # Dart special metadata
                 if language == "dart":
                     dart_type = self.detect_dart_type(file_path_obj, content)
                     base_metadata["dart_type"] = dart_type
                     self._stats["dart_files_processed"] += 1
+                
+                # Phase 3.5.3: Local Git Intelligence (Rich Metadata)
+                # Inject ticket_ids, commit_messages, intent_summary from analyzer
+                if file_path in file_context_dict:
+                    git_context = file_context_dict[file_path]
+                    base_metadata["ticket_ids"] = git_context["ticket_ids"]
+                    base_metadata["commit_messages"] = git_context["commit_messages"]
+                    base_metadata["intent_summary"] = git_context["intent_summary"]
+                    logger.debug(
+                        "Injected git metadata for %s: %d tickets, %d commits",
+                        file_path,
+                        len(git_context["ticket_ids"]),
+                        len(git_context["commit_messages"]),
+                    )
                 
                 # Phase 3.5.1: Per-file context mapping (priority over global context)
                 if file_context_map and file_path in file_context_map:
@@ -1215,6 +1385,8 @@ class GitIngestor:
         repo_path: Path,
         repo_name: str,
         branch: str,
+        file_context_dict: Optional[Dict[str, Dict[str, Any]]] = None,
+        project_tag: Optional[str] = None,  # NEW: Phase 3.7.3
     ) -> List[Dict[str, Any]]:
         """
         Walk repository and process all eligible files.
@@ -1227,10 +1399,16 @@ class GitIngestor:
             repo_path: Path to cloned repository.
             repo_name: Name of the repository.
             branch: Git branch name.
+            file_context_dict: Phase 3.5.3 git metadata (ticket_ids, commit_messages, intent_summary).
+            project_tag: Phase 3.7.3 project tag for chunk association.
             
         Returns:
             List of document chunks with metadata.
         """
+        # Default to empty dict if not provided
+        if file_context_dict is None:
+            file_context_dict = {}
+        
         chunks: List[Dict[str, Any]] = []
         
         for root, dirs, files in os.walk(repo_path):
@@ -1273,6 +1451,26 @@ class GitIngestor:
                     "language": language,
                 }
                 
+                # === Phase 3.6: Multi-Repo Infrastructure ===
+                # Inject repo_url and repo_category from RepoConfig
+                if self._repo_config:
+                    base_metadata["repo_url"] = self._repo_config.url
+                    base_metadata["repo_category"] = self._repo_config.category.value
+                    
+                    # Phase 3.6.1: Context Enrichment
+                    if self._repo_config.context_description:
+                        base_metadata["repo_description"] = self._repo_config.context_description
+                else:
+                    # Code-level enforcement: repo_url MUST NOT be None for new ingestions
+                    raise ValueError(
+                        "repo_url is required for new ingestions (Phase 3.6). "
+                        "Please provide RepoConfig to GitIngestor constructor."
+                    )
+                
+                # === Phase 3.7.3: Project Tag Injection ===
+                if project_tag:
+                    base_metadata["project_tag"] = project_tag
+                
                 # === DART SPECIAL METADATA ===
                 # Add dart_type for enhanced Dart file categorization
                 if language == "dart":
@@ -1283,6 +1481,20 @@ class GitIngestor:
                         "Dart file %s detected as type: %s",
                         relative_path,
                         dart_type,
+                    )
+                
+                # Phase 3.5.3: Local Git Intelligence (Rich Metadata)
+                # Inject ticket_ids, commit_messages, intent_summary from analyzer
+                if relative_path in file_context_dict:
+                    git_context = file_context_dict[relative_path]
+                    base_metadata["ticket_ids"] = git_context["ticket_ids"]
+                    base_metadata["commit_messages"] = git_context["commit_messages"]
+                    base_metadata["intent_summary"] = git_context["intent_summary"]
+                    logger.debug(
+                        "Injected git metadata for %s: %d tickets, %d commits",
+                        relative_path,
+                        len(git_context["commit_messages"]),
+                        len(git_context["commit_messages"]),
                     )
                 
                 # Create chunk documents with metadata

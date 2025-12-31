@@ -31,6 +31,30 @@ services:
     restart: unless-stopped
 
   # ================================
+  # Ollama Local LLM Service (Phase 3.7)
+  # ================================
+  ollama:
+    image: ollama/ollama:latest
+    container_name: memoria-ollama
+    ports:
+      - "11434:11434"  # Ollama API
+    volumes:
+      # CRITICAL: Persist downloaded models (prevent re-download on restart)
+      - ollama_data:/root/.ollama
+    environment:
+      # VPN Proxy (if needed for model download)
+      - HTTP_PROXY=${HTTP_PROXY:-}
+      - HTTPS_PROXY=${HTTPS_PROXY:-}
+      - NO_PROXY=${NO_PROXY:-}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s  # Allow time for first model download
+    restart: unless-stopped
+
+  # ================================
   # Team Brain API Service
   # ================================
   api:
@@ -62,9 +86,10 @@ services:
       - LLM_TEMPERATURE=${LLM_TEMPERATURE:-0.3}
       - LLM_MAX_TOKENS=${LLM_MAX_TOKENS:-1000}
       
-      # Ollama Settings
+      # Ollama Settings (Phase 3.7)
       - USE_OLLAMA=${USE_OLLAMA:-false}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama2}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - OLLAMA_BASE_URL=http://ollama:11434
       
       # Embedding Configuration
       - EMBEDDING_MODEL_NAME=${EMBEDDING_MODEL_NAME:-all-MiniLM-L6-v2}
@@ -106,4 +131,6 @@ services:
 # Named volumes for data persistence
 volumes:
   qdrant_data:
+    driver: local
+  ollama_data:  # Phase 3.7.1: Persist Ollama models
     driver: local

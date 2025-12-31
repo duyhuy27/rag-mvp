@@ -51,10 +51,19 @@ WORKDIR /app
 # Copy installed packages from builder stage
 COPY --from=builder /root/.local /home/appuser/.local
 
-# Install git for runtime cloning (Phase 2: Git Ingestor)
-# and create temp directory for cloned repos
+# ================================
+# Install runtime dependencies
+# ================================
+# Phase 2: Git for runtime cloning
+# Phase 3.7.1: System libraries for Document Intelligence (Docling)
+# CRITICAL: Install BEFORE switching to USER appuser (requires root)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
+    curl \
+    libgl1 \
+    libglib2.0-0 \
+    tesseract-ocr \
+    poppler-utils \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /tmp/repos \
     && chown appuser:appuser /tmp/repos

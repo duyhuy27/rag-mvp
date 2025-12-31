@@ -140,18 +140,29 @@ class StateManager:
     @staticmethod
     def _make_repo_key(repo_url: str, branch: str) -> str:
         """
-        Generate unique key for a repository.
+        Generate unique sanitized key for a repository.
         
-        Format: {repo_url}_{branch}
+        Phase 3.6 Update: Use MD5 hash to sanitize URL special characters.
+        Raw URL contains `:`, `/`, `@` which can cause issues with filesystem/JSON keys.
+        
+        Format: {md5_hash}_{branch}
         
         Args:
             repo_url: Repository URL.
             branch: Branch name.
             
         Returns:
-            Unique repo key string.
+            Unique repo key string (e.g., "a1b2c3d4e5f6..._{branch}").
+        
+        Examples:
+            >>> _make_repo_key("https://gitlab.com/user/repo.git", "main")
+            "5d41402abc4b2a76b9719d911017c592_main"
         """
-        return f"{repo_url}_{branch}"
+        import hashlib
+        
+        # Sanitize URL with MD5 hash (collision-resistant, fixed-length)
+        url_hash = hashlib.md5(repo_url.encode()).hexdigest()
+        return f"{url_hash}_{branch}"
     
     def get_state(self, repo_url: str, branch: str) -> Optional[RepoState]:
         """
