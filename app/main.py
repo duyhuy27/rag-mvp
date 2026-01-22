@@ -31,6 +31,10 @@ from app.services.vector_store import (
     init_vector_service,
     shutdown_vector_service,
 )
+from app.services.gitlab_service import (
+    init_gitlab_service,
+    shutdown_gitlab_service,
+)
 
 # Configure logging
 logging.basicConfig(
@@ -84,6 +88,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await init_rag_engine(settings)
         logger.info("RAG engine initialized successfully")
 
+        # Initialize GitLab service
+        await init_gitlab_service(settings)
+        logger.info("GitLab service initialized successfully")
+
     except Exception as e:
         logger.error("Failed to initialize services: %s", str(e))
         # Allow app to start even if services are not available
@@ -96,6 +104,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Shutdown
     # ================================
     logger.info("Shutting down Team Brain API...")
+    await shutdown_gitlab_service()
     await shutdown_rag_engine()
     await shutdown_embedding_service()
     await shutdown_vector_service()

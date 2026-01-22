@@ -13,16 +13,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import RAGEngineException
+from app.core.prompts import MEMORIA_SYSTEM_PROMPT, CHAT_PROMPT_TEMPLATE
 
 # Configure module logger
 logger = logging.getLogger(__name__)
-
-# Default prompt template for RAG
-SYSTEM_PROMPT = """Bạn là một trợ lý AI thông minh. Hãy sử dụng thông tin từ context được cung cấp để trả lời câu hỏi của người dùng một cách chính xác và hữu ích.
-
-Nếu không tìm thấy thông tin phù hợp trong context, hãy nói rõ rằng bạn không có đủ thông tin để trả lời.
-
-Hãy trả lời bằng tiếng Việt nếu câu hỏi bằng tiếng Việt, hoặc tiếng Anh nếu câu hỏi bằng tiếng Anh."""
 
 
 class RAGEngine:
@@ -75,7 +69,7 @@ class RAGEngine:
                 base_url="https://openrouter.ai/api/v1",
                 api_key=self.settings.openrouter_api_key,
                 model=model,
-                temperature=0.3,
+                temperature=0.1,  # Low temperature for strict logic enforcement
                 max_tokens=1000,
             )
 
@@ -136,21 +130,14 @@ class RAGEngine:
 
         try:
             # Build the context string from chunks
-            context = "\n\n---\n\n".join(context_chunks) if context_chunks else ""
+            context = "\n\n---\n\n".join(context_chunks) if context_chunks else "No context provided."
 
-            # Create the prompt
-            if context:
-                user_prompt = f"""Dựa vào context sau đây:
+            # Use MEMORIA architecture prompt template
+            user_prompt = CHAT_PROMPT_TEMPLATE.format(context=context, query=query)
 
-{context}
-
-Hãy trả lời câu hỏi: {query}"""
-            else:
-                user_prompt = f"""Không có context được cung cấp. Hãy trả lời câu hỏi dựa trên kiến thức chung: {query}"""
-
-            # Create messages
+            # Create messages with MEMORIA System Prompt
             messages = [
-                SystemMessage(content=SYSTEM_PROMPT),
+                SystemMessage(content=MEMORIA_SYSTEM_PROMPT),
                 HumanMessage(content=user_prompt),
             ]
 

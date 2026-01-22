@@ -65,29 +65,54 @@ class Settings(BaseSettings):
         description="API key for OpenRouter",
     )
     llm_model: str = Field(
-        default="anthropic/claude-3-haiku",
-        description="Default LLM model for generation",
+        default="x-ai/grok-code-fast-1",
+        description="Default LLM model for generation (Grok for code)",
     )
 
     # ================================
-    # Embedding Configuration
+    # Embedding Configuration (Voyage AI)
     # ================================
+    embedding_provider: str = Field(
+        default="voyage",
+        description="Embedding provider: 'voyage' or 'local'",
+    )
+    voyage_api_key: str = Field(
+        default="pa-yqI0qYWKxQUaApYs_xTOSRPp_0FMCYUNXUxFyF9hjcB",
+        description="Voyage AI API key for embeddings and reranking",
+    )
+    voyage_embed_model: str = Field(
+        default="voyage-code-3",
+        description="Voyage embedding model (code-optimized)",
+    )
+    voyage_rerank_model: str = Field(
+        default="rerank-lite-1",
+        description="Voyage reranker model",
+    )
+    # Legacy local models (fallback only)
     embedding_model_name: str = Field(
         default="all-MiniLM-L6-v2",
-        description="HuggingFace model for dense embeddings",
+        description="HuggingFace model for dense embeddings (local fallback)",
     )
     sparse_model_name: str = Field(
         default="Qdrant/bm25",
         description="FastEmbed model for sparse embeddings",
     )
     dense_vector_size: int = Field(
-        default=384,
-        description="Dimension of dense embedding vectors",
+        default=1024,
+        description="Dimension of dense embedding vectors (1024 for voyage-code-3)",
     )
 
     # ================================
     # RAG Configuration
     # ================================
+    chunk_size: int = Field(
+        default=1500,
+        description="Maximum characters per chunk",
+    )
+    chunk_overlap: int = Field(
+        default=200,
+        description="Overlap characters between chunks",
+    )
     retrieval_top_k: int = Field(
         default=5,
         ge=1,

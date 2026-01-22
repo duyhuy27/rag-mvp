@@ -94,6 +94,32 @@ class RichChunkMetadata(BaseModel):
         examples=["smarthome_v2", "payment_gateway", "iot_core"],
     )
     
+    # === Phase 3.8: Code Structure & Bridge Intelligence ===
+    bridge_keys: List[str] = Field(
+        default_factory=list,
+        description=(
+            "MethodChannel method names for Flutter ↔ Native tracing. "
+            "Dart: outgoing invokeMethod calls. Kotlin/Swift: incoming handlers."
+        ),
+        examples=[["native_start_cam", "turn_off_flash"], ["getUserProfile"]],
+    )
+    imported_modules: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Imported package names (system imports filtered). "
+            "Enables dependency tracing between repositories."
+        ),
+        examples=[["vnpt_camera_sdk", "payment_core"], ["dio", "get"]],
+    )
+    defined_symbols: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Class and function names defined in this chunk. "
+            "Enables symbol lookup across codebase."
+        ),
+        examples=[["CameraManager", "startPreview"], ["PaymentController"]],
+    )
+    
     # === Intelligence Layer (Local Git Extraction) ===
     ticket_ids: List[str] = Field(
         default_factory=list,

@@ -14,6 +14,7 @@ Features:
 
 import hashlib  # Phase 3.6: Clone path sanitization
 import logging
+import re  # Phase 3.8: Code Structure Extraction
 import os
 import shutil
 import subprocess
@@ -28,9 +29,11 @@ from scripts.local_git_analyzer import LocalGitAnalyzer
 from app.core.activity_logger import ActivityLogger
 from app.schemas.activity_log import ActivityAction, ActivityStatus
 from app.schemas.repo_config import RepoConfig  # NEW: Phase 3.6
+
 from app.services.embedding_service import EmbeddingService, get_embedding_service
 from app.services.project_service import ProjectService  # NEW: Phase 3.7.3
 from app.services.vector_store import VectorService, get_vector_service
+from app.core.config import get_settings
 
 # Configure module logger
 logger = logging.getLogger(__name__)
@@ -43,9 +46,7 @@ logger = logging.getLogger(__name__)
 # Maximum file size to process (500KB) - prevents memory issues with large files
 MAX_FILE_SIZE: int = 1024 * 500  # 500KB
 
-# Chunk configuration - optimized for mobile UI code
-CHUNK_SIZE: int = 2000  # Large enough for widget trees
-CHUNK_OVERLAP: int = 200  # Ensures context continuity
+
 
 # Base directory for cloned repos
 TEMP_REPOS_DIR: str = "/tmp/repos"
@@ -256,6 +257,71 @@ IMPORTANT_CONFIG_FILES: Set[str] = {
 }
 
 
+# ==================================
+# Phase 3.8: Code Structure Extraction
+# ==================================
+# Compiled regex patterns for Bridge Intelligence (Flutter ↔ Native tracing).
+# Compiled at module level for performance (singleton patterns).
+#
+# LIMITATION: Only supports String Literals extraction.
+# Dynamic strings (e.g., invokeMethod('prefix_$id') or METHOD_CONST)
+# are intentionally NOT captured to avoid false positives.
+
+# --- Dart Patterns (Outgoing Bridge Calls) ---
+# Captures: channel.invokeMethod('method_name')
+_RE_DART_BRIDGE = re.compile(r'\.invokeMethod\s*\(\s*[\'"]([^\'"]+)[\'"]')
+
+# Captures: import 'package:package_name/...';
+_RE_DART_IMPORT = re.compile(r'^\s*import\s+[\'"]package:([^/]+)/', re.MULTILINE)
+
+# Captures: class ClassName
+_RE_DART_CLASS = re.compile(r'\bclass\s+(\w+)')
+
+# --- Kotlin/Java Patterns (Incoming Bridge Handlers) ---
+# Covers:
+#   1. if (call.method == "name")       -> Classic if-else
+#   2. case "name":                     -> Java switch-case
+#   3. "name" ->                        -> Kotlin when expression
+_RE_KT_BRIDGE = re.compile(
+    r'call\.method\s*==\s*[\'"]([^\'"]+)[\'"]|'  # if-else
+    r'case\s*[\'"]([^\'"]+)[\'"]|'               # switch-case
+    r'[\'"]([^\'"]+)[\'"]\s*->'                   # kotlin when
+)
+
+# Captures: class ClassName
+_RE_KT_CLASS = re.compile(r'\bclass\s+(\w+)')
+
+# Captures: fun functionName(
+_RE_KT_FUNC = re.compile(r'\bfun\s+(\w+)\s*\(')
+
+# Captures: public/private void methodName( (Java methods)
+_RE_JAVA_METHOD = re.compile(
+    r'(?:public|private|protected)?\s*(?:static)?\s*\w+\s+(\w+)\s*\('
+)
+
+# --- Swift/ObjC Patterns (Incoming Bridge Handlers) ---
+# Covers: if call.method == "name"
+_RE_SWIFT_BRIDGE = re.compile(r'call\.method\s*==\s*[\'"]([^\'"]+)[\'"]')
+
+# Captures: class ClassName
+_RE_SWIFT_CLASS = re.compile(r'\bclass\s+(\w+)')
+
+# Captures: func functionName(
+_RE_SWIFT_FUNC = re.compile(r'\bfunc\s+(\w+)\s*\(')
+
+# --- System Imports Filter (Blacklist) ---
+# These are filtered out from imported_modules to reduce noise.
+_SYSTEM_IMPORTS: frozenset = frozenset({
+    # Dart/Flutter built-in
+    "dart", "flutter", "async", "collection", "convert", "io", "math",
+    "typed_data", "meta", "path", "http",
+    # Android/Java
+    "java", "kotlin", "android", "androidx", "com.google",
+    # iOS/Swift
+    "swift", "foundation", "uikit", "swiftui", "combine", "coregraphics",
+})
+
+
 class GitIngestor:
     """
     Production-grade service for ingesting code from GitHub repositories.
@@ -376,6 +442,83 @@ class GitIngestor:
                 str(e),
             )
             return None
+    
+    # ==================================
+    # Phase 3.8: Code Structure Extraction
+    # ==================================
+    
+    def _extract_code_structure(
+        self,
+        content: str,
+        extension: str,
+    ) -> Dict[str, List[str]]:
+        """
+        Extract structural metadata from code for Bridge Intelligence.
+        
+        Enables cross-layer tracing (Flutter ↔ Native) by extracting:
+        - bridge_keys: MethodChannel method invocations/handlers
+        - imports: Package dependencies (filtered, no system imports)
+        - definitions: Class/Function names defined in file
+        
+        LIMITATION: Only supports String Literals extraction.
+        Dynamic strings (e.g., invokeMethod('prefix_$id') or METHOD_CONST)
+        are intentionally NOT captured to avoid false positives.
+        
+        Args:
+            content: Raw file content.
+            extension: File extension (e.g., ".dart", ".kt", ".swift").
+        
+        Returns:
+            Dict with keys: bridge_keys, imports, definitions (all List[str]).
+        """
+        result: Dict[str, List[str]] = {
+            "bridge_keys": [],
+            "imports": [],
+            "definitions": [],
+        }
+        
+        ext = extension.lower()
+        
+        if ext == ".dart":
+            # Bridge: invokeMethod calls (outgoing to Native)
+            result["bridge_keys"] = _RE_DART_BRIDGE.findall(content)
+            
+            # Imports: package dependencies (filter system imports)
+            raw_imports = _RE_DART_IMPORT.findall(content)
+            result["imports"] = [
+                pkg for pkg in raw_imports
+                if pkg.lower() not in _SYSTEM_IMPORTS
+            ]
+            
+            # Definitions: class names
+            result["definitions"] = _RE_DART_CLASS.findall(content)
+        
+        elif ext in (".kt", ".java"):
+            # Bridge: incoming MethodChannel handlers
+            matches = _RE_KT_BRIDGE.findall(content)
+            # Flatten tuples (regex groups) and filter empty strings
+            result["bridge_keys"] = [
+                m for tup in matches for m in tup if m
+            ]
+            
+            # Definitions: classes + functions
+            classes = _RE_KT_CLASS.findall(content)
+            if ext == ".kt":
+                funcs = _RE_KT_FUNC.findall(content)
+            else:
+                funcs = _RE_JAVA_METHOD.findall(content)
+            result["definitions"] = classes + funcs
+        
+        elif ext in (".swift", ".m"):
+            # Bridge: incoming MethodChannel handlers
+            result["bridge_keys"] = _RE_SWIFT_BRIDGE.findall(content)
+            
+            # Definitions: classes + functions
+            classes = _RE_SWIFT_CLASS.findall(content)
+            funcs = _RE_SWIFT_FUNC.findall(content)
+            result["definitions"] = classes + funcs
+        
+        return result
     
     # ==================================
     # Safety Guard Functions
@@ -579,6 +722,7 @@ class GitIngestor:
         """
         file_name = file_path.name
         extension = file_path.suffix.lower()
+        settings = get_settings()
         
         # === DART SPECIAL HANDLING ===
         # Use custom deep-context-aware separators for Flutter/Dart
@@ -586,8 +730,8 @@ class GitIngestor:
             logger.debug("Using DART custom splitter for: %s", file_name)
             return RecursiveCharacterTextSplitter(
                 separators=DART_SEPARATORS,
-                chunk_size=CHUNK_SIZE,
-                chunk_overlap=CHUNK_OVERLAP,
+                chunk_size=settings.chunk_size,
+                chunk_overlap=settings.chunk_overlap,
                 length_function=len,
                 is_separator_regex=False,
             )
@@ -597,8 +741,8 @@ class GitIngestor:
         if file_name in IMPORTANT_CONFIG_FILES:
             logger.debug("Using text splitter for config file: %s", file_name)
             return RecursiveCharacterTextSplitter(
-                chunk_size=CHUNK_SIZE,
-                chunk_overlap=CHUNK_OVERLAP,
+                chunk_size=settings.chunk_size,
+                chunk_overlap=settings.chunk_overlap,
                 length_function=len,
             )
         
@@ -609,15 +753,15 @@ class GitIngestor:
             logger.debug("Using %s splitter for: %s", language.value, file_name)
             return RecursiveCharacterTextSplitter.from_language(
                 language=language,
-                chunk_size=CHUNK_SIZE,
-                chunk_overlap=CHUNK_OVERLAP,
+                chunk_size=settings.chunk_size,
+                chunk_overlap=settings.chunk_overlap,
             )
         
         # === DEFAULT ===
         # Standard text splitter for unknown file types
         return RecursiveCharacterTextSplitter(
-            chunk_size=CHUNK_SIZE,
-            chunk_overlap=CHUNK_OVERLAP,
+            chunk_size=settings.chunk_size,
+            chunk_overlap=settings.chunk_overlap,
             length_function=len,
         )
     
@@ -726,21 +870,27 @@ class GitIngestor:
         # Ensure parent directory exists
         clone_path.parent.mkdir(parents=True, exist_ok=True)
         
-        logger.info(
-            "Cloning repository: %s (branch: %s) to %s",
-            repo_url,
-            branch,
-            clone_path,
-        )
-        
+        # Prepare authentication for private repos
+        auth_url = repo_url
+        settings = get_settings()
+        if settings.gitlab_token:
+            # Inject token into URL: https://oauth2:TOKEN@gitlab.com/...
+            scheme, rest = repo_url.split("://", 1)
+            auth_url = f"{scheme}://oauth2:{settings.gitlab_token}@{rest}"
+
         try:
-            # Shallow clone for efficiency
-            git.Repo.clone_from(
-                repo_url,
-                clone_path,
+            # 1. Clone repository
+            logger.info("Cloning repository for incremental check: %s (branch: %s)", repo_url, branch)
+            
+            if os.path.exists(clone_path): # Changed temp_dir to clone_path
+                shutil.rmtree(clone_path)
+                
+            git.Repo.clone_from( # Changed Repo to git.Repo
+                auth_url,
+                clone_path, # Changed temp_dir to clone_path
                 branch=branch,
-                depth=1,  # Shallow clone
-                single_branch=True,
+                depth=1,
+                single_branch=True
             )
             logger.info("Successfully cloned repository")
             return clone_path
@@ -970,6 +1120,14 @@ class GitIngestor:
             # Step 1: Clone repository (full clone for git diff)
             actual_clone_url = clone_url if clone_url else repo_url
             
+            # Prepare authentication for private repos
+            settings = get_settings()
+            auth_url = actual_clone_url
+            if settings.gitlab_token:
+                 # Inject token into URL: https://oauth2:TOKEN@gitlab.com/...
+                scheme, rest = actual_clone_url.split("://", 1)
+                auth_url = f"{scheme}://oauth2:{settings.gitlab_token}@{rest}"
+
             import git
             clone_path = Path(TEMP_REPOS_DIR) / f"{repo_name}_{self.task_id[:8]}"
             clone_path.parent.mkdir(parents=True, exist_ok=True)
@@ -982,7 +1140,7 @@ class GitIngestor:
             
             # FULL clone (not shallow) để có git history cho diff
             git.Repo.clone_from(
-                actual_clone_url,
+                auth_url,
                 clone_path,
                 branch=branch,
                 # NO depth=1 here - need full history for diff
@@ -1290,6 +1448,17 @@ class GitIngestor:
                 if final_project_tag:
                     base_metadata["project_tag"] = final_project_tag
                 
+                # === Phase 3.8: Code Structure & Bridge Intelligence ===
+                code_structure = self._extract_code_structure(
+                    content, file_path_obj.suffix
+                )
+                if code_structure["bridge_keys"]:
+                    base_metadata["bridge_keys"] = code_structure["bridge_keys"]
+                if code_structure["imports"]:
+                    base_metadata["imported_modules"] = code_structure["imports"]
+                if code_structure["definitions"]:
+                    base_metadata["defined_symbols"] = code_structure["definitions"]
+                
                 # Dart special metadata
                 if language == "dart":
                     dart_type = self.detect_dart_type(file_path_obj, content)
@@ -1471,6 +1640,17 @@ class GitIngestor:
                 if project_tag:
                     base_metadata["project_tag"] = project_tag
                 
+                # === Phase 3.8: Code Structure & Bridge Intelligence ===
+                code_structure = self._extract_code_structure(
+                    content, file_path.suffix
+                )
+                if code_structure["bridge_keys"]:
+                    base_metadata["bridge_keys"] = code_structure["bridge_keys"]
+                if code_structure["imports"]:
+                    base_metadata["imported_modules"] = code_structure["imports"]
+                if code_structure["definitions"]:
+                    base_metadata["defined_symbols"] = code_structure["definitions"]
+                
                 # === DART SPECIAL METADATA ===
                 # Add dart_type for enhanced Dart file categorization
                 if language == "dart":
@@ -1637,6 +1817,7 @@ async def run_git_ingestion(
     clone_url: Optional[str] = None,
     context_description: Optional[str] = None,
     file_context_map: Optional[Dict[str, str]] = None,
+    project_tag: Optional[str] = None,  # NEW: Phase 3.7.3
 ) -> Dict[str, Any]:
     """
     Run git ingestion as a background task (Phase 3: Smart Mode).
@@ -1651,16 +1832,41 @@ async def run_git_ingestion(
         clone_url: Optional authenticated clone URL (GitLab Enterprise).
         context_description: Optional context metadata for RAG (fallback).
         file_context_map: Phase 3.5.1 per-file context mapping.
+        project_tag: Phase 3.7.3 explicit project tag override.
         
     Returns:
         Dict with ingestion results and mode stats.
     """
     import time
     from app.core.state_manager import StateManager
+    from app.schemas.repo_config import RepoConfig, RepoCategory
+    from app.core.task_manager import get_task_manager  # NEW: Phase 3.8.1
+
+    # Get Task Manager instance
+    task_manager = get_task_manager()
     
-    # Initialize components
+    # Update status to PROCESSING
+    if task_id:
+        task_manager.update_progress(
+            task_id=task_id,
+            message="Initializing ingestion...",
+            delta=0
+        )
+    
+    # Create RepoConfig from parameters (Phase 3.6 requirement)
+    repo_config = RepoConfig(
+        url=repo_url,
+        branch=branch,
+        category=RepoCategory.MAIN,
+        clone_url=clone_url,
+        context_description=context_description,
+        project_tag=project_tag,  # Phase 3.7.3
+    )
+    
+    # Initialize components with RepoConfig
     ingestor = GitIngestor(
         state_manager=StateManager(),  # Singleton instance
+        repo_config=repo_config,  # Phase 3.6: Required for metadata injection
     )
     activity_logger = ActivityLogger()  # Singleton instance
     
@@ -1687,6 +1893,10 @@ async def run_git_ingestion(
     )
     
     try:
+        # Update progress
+        if task_id:
+            task_manager.update_progress(task_id=task_id, message="Analyzing repository...")
+
         # Use process_incremental (auto-detects mode)
         result = await ingestor.process_incremental(
             repo_url=repo_url,
@@ -1694,6 +1904,7 @@ async def run_git_ingestion(
             clone_url=clone_url,
             context_description=context_description,
             file_context_map=file_context_map,  # Phase 3.5.1
+            project_tag=project_tag,  # Phase 3.7.3
         )
         
         # Calculate duration
@@ -1732,13 +1943,23 @@ async def run_git_ingestion(
             duration_ms=duration_ms,
         )
         
-        return {
+        response = {
             "task_id": task_id or ingestor.task_id,
             "status": "completed",
             "repo_name": repo_name,
             "branch": branch,
             **result,  # Include mode, files_processed, chunks_added, chunks_deleted, message
         }
+
+        # Update Task Status to COMPLETED
+        if task_id:
+            task_manager.complete_task(
+                task_id=task_id,
+                message=details,
+                result=response
+            )
+        
+        return response
     
     except Exception as e:
         # Calculate duration
@@ -1756,11 +1977,21 @@ async def run_git_ingestion(
             duration_ms=duration_ms,
         )
         
+        error_msg = str(e)
+        
+        # Update Task Status to FAILED
+        if task_id:
+            task_manager.fail_task(
+                task_id=task_id,
+                error=error_msg,
+                message="Ingestion failed"
+            )
+
         return {
             "task_id": task_id or ingestor.task_id,
             "status": "failed",
             "repo_name": repo_name,
             "branch": branch,
-            "error": str(e),
+            "error": error_msg,
         }
 

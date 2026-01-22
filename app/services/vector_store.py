@@ -143,8 +143,10 @@ class VectorService:
         Create collection if it doesn't exist (idempotent).
 
         Creates a Qdrant collection configured for hybrid search with:
-        - Dense vectors: all-MiniLM-L6-v2 (384 dimensions)
+        - Dense vectors: voyage-code-3 (1024 dimensions)
         - Sparse vectors: BM25 via fastembed
+
+        Phase 3.8.1: Auto-deletes collection if vector dimension mismatches.
 
         This method is idempotent - calling it multiple times with the
         same configuration will not cause errors or duplicate collections.
@@ -163,18 +165,42 @@ class VectorService:
             existing_names = [c.name for c in collections.collections]
 
             if collection_name in existing_names:
-                logger.info("Collection '%s' already exists", collection_name)
-                return False
+                # Phase 3.8.1: Check vector dimension
+                collection_info = await self.client.get_collection(collection_name)
+                current_size = collection_info.config.params.vectors.get("dense").size
+                expected_size = self.settings.dense_vector_size
+                
+                if current_size != expected_size:
+                    logger.warning(
+                        "⚠️ DIMENSION MISMATCH: Collection '%s' has %d dims, expected %d. "
+                        "AUTO-DELETING collection for re-ingestion.",
+                        collection_name,
+                        current_size,
+                        expected_size,
+                    )
+                    await self.client.delete_collection(collection_name)
+                    logger.info("Deleted collection '%s'. Will recreate with correct dimensions.", collection_name)
+                    # Fall through to create collection
+                else:
+                    logger.info("Collection '%s' already exists with correct dimensions (%d)", collection_name, current_size)
+                    return False
+            else:
+                # Collection doesn't exist, will create
+                pass
 
             # Create collection with hybrid vector configuration
-            logger.info("Creating collection '%s' with hybrid vectors", collection_name)
+            logger.info(
+                "Creating collection '%s' with hybrid vectors (dense=%d)",
+                collection_name,
+                self.settings.dense_vector_size,
+            )
 
             await self.client.create_collection(
                 collection_name=collection_name,
                 vectors_config={
                     # Dense vector configuration for semantic search
                     "dense": models.VectorParams(
-                        size=self.settings.dense_vector_size,  # 384 for all-MiniLM-L6-v2
+                        size=self.settings.dense_vector_size,  # 1024 for voyage-code-3
                         distance=models.Distance.COSINE,
                         on_disk=False,
                     ),

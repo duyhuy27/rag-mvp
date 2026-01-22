@@ -4,16 +4,18 @@ Ingestion Endpoint Module.
 Provides endpoints for adding documents to the knowledge base:
 - POST /ingest: Direct document ingestion
 - POST /ingest/git: GitHub repository ingestion (async)
+- GET /ingest/status/{task_id}: Check ingestion task status
 """
 
 import logging
 import uuid
 from typing import List
 
-from fastapi import APIRouter, BackgroundTasks, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 
 from app.api.deps import EmbeddingServiceDep, GitLabServiceDep, SettingsDep, VectorServiceDep
 from app.core.exceptions import IngestionException
+from app.core.task_manager import get_task_manager
 from app.schemas.git_ingest import GitIngestRequest, GitIngestResponse
 from app.schemas.ingest import IngestRequest, IngestResponse
 from app.services.git_ingestor import GitIngestor, run_git_ingestion
@@ -178,6 +180,13 @@ async def ingest_git_repo(
         request.branch,
     )
     
+    # Create task in TaskManager (Phase 3.8.1)
+    task_manager = get_task_manager()
+    task_manager.create_task(
+        task_id=task_id,
+        message="Queued for ingestion...",
+    )
+    
     # Add background task for async processing
     # This allows the client to get an immediate response
     background_tasks.add_task(
@@ -197,6 +206,36 @@ async def ingest_git_repo(
         repo_name=repo_name,
         branch=request.branch,
     )
+
+
+@router.get(
+    "/ingest/status/{task_id}",
+    summary="Check ingestion task status",
+    description="Get the status and progress of a background ingestion task.",
+)
+async def get_ingest_status(task_id: str):
+    """
+    Check the status of a background ingestion task.
+    
+    Args:
+        task_id: The task ID returned from /ingest/git.
+    
+    Returns:
+        Task status including progress, percentage, and any errors.
+    
+    Raises:
+        HTTPException: If task not found.
+    """
+    task_manager = get_task_manager()
+    task = task_manager.get_task(task_id)
+    
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Task not found: {task_id}",
+        )
+    
+    return task.to_dict()
 
 
 @router.get(
