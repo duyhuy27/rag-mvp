@@ -2,10 +2,12 @@
 """Quick script to list accessible GitLab groups."""
 
 import asyncio
+import os
+
 import httpx
 
-GITLAB_URL = "https://gitlab.vnpt-technology.vn"
-GITLAB_TOKEN = "glpat-GZTu5NfeKg9QJjNF-ejd"  # From .env
+GITLAB_URL = os.getenv("GITLAB_URL", "https://gitlab.com")
+GITLAB_TOKEN = os.getenv("GITLAB_TOKEN", "")
 
 
 async def list_groups():
@@ -43,4 +45,7 @@ async def list_groups():
 
 
 if __name__ == "__main__":
+    if not GITLAB_TOKEN:
+        print("❌ GITLAB_TOKEN not set. Set it in .env or: export GITLAB_TOKEN=glpat-xxx")
+        exit(1)
     asyncio.run(list_groups())

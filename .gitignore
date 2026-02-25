@@ -51,10 +51,14 @@ htmlcov/
 .env
 .env.local
 .env.*.local
+.env.demo
+.env.production
+.env.development
 
 # Backup env files (if created)
 .env.backup
 .env.bak
+.env.*.bak
 
 # ================================
 # Data & Logs
@@ -62,15 +66,25 @@ htmlcov/
 
 # Vector Database Storage
 qdrant_data/
+chroma_db/
 *.qdrant
 
 # Temporary Repositories (Git Clones)
 /tmp/repos/
-repos/
+repos/*
+!repos/.gitkeep
 
 # Application Logs
 *.log
 logs/
+streamlit.log
+stress_test_output.log
+
+# Runtime Data (may contain project-specific info)
+data/chat_history.json
+data/chat_history.json.lock
+data/ingestion_state.json
+data/projects.json
 
 # Activity Logs (Audit Trail - Phase 3.5)
 data/activity_log.jsonl

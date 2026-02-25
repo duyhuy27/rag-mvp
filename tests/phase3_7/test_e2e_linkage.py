@@ -173,6 +173,7 @@ def connect_tuya_device(device_id: str, token: str):
 
     # Hybrid search with project filter
     results = await vector_service.hybrid_search(
+        query=query,
         dense_vector=query_dense[0],
         sparse_vector=query_sparse[0],  # Already a dict with indices/values
         limit=10,

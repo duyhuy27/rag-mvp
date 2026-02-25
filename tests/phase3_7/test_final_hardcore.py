@@ -240,6 +240,7 @@ def handle_critical_failure(error_code):
     query_embeddings = await embedding_service.embed_texts([query])
 
     results = await vector_service.hybrid_search(
+        query=query,
         dense_vector=query_embeddings["dense"][0],
         sparse_vector=query_embeddings["sparse"][0],
         limit=10,

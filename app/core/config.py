@@ -65,8 +65,20 @@ class Settings(BaseSettings):
         description="API key for OpenRouter",
     )
     llm_model: str = Field(
-        default="x-ai/grok-code-fast-1",
-        description="Default LLM model for generation (Grok for code)",
+        default="google/gemini-2.0-flash-001",
+        description="Default LLM model for generation (Gemini 2.0 Flash)",
+    )
+    llm_temperature: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=2.0,
+        description="LLM temperature for generation (0.0-2.0, lower = more focused)",
+    )
+    llm_max_tokens: int = Field(
+        default=3000,
+        ge=100,
+        le=10000,
+        description="Maximum tokens for LLM response",
     )
 
     # ================================
@@ -77,15 +89,15 @@ class Settings(BaseSettings):
         description="Embedding provider: 'voyage' or 'local'",
     )
     voyage_api_key: str = Field(
-        default="pa-yqI0qYWKxQUaApYs_xTOSRPp_0FMCYUNXUxFyF9hjcB",
-        description="Voyage AI API key for embeddings and reranking",
+        default="",
+        description="Voyage AI API key for embeddings and reranking (set in .env)",
     )
     voyage_embed_model: str = Field(
         default="voyage-code-3",
         description="Voyage embedding model (code-optimized)",
     )
     voyage_rerank_model: str = Field(
-        default="rerank-lite-1",
+        default="rerank-2.5-lite",
         description="Voyage reranker model",
     )
     # Legacy local models (fallback only)
@@ -146,6 +158,38 @@ class Settings(BaseSettings):
     gitlab_verify_ssl: bool = Field(
         default=True,
         description="Verify SSL certificates for GitLab API calls",
+    )
+
+    # ================================
+    # Telegram Integration
+    # ================================
+    telegram_bot_token: str = Field(
+        default="",
+        description="Telegram bot token for notifications",
+    )
+    telegram_chat_id: str = Field(
+        default="",
+        description="Default Telegram chat ID for review reports",
+    )
+
+    # ================================
+    # Neo4j Graph Database (Phase 4: Cross-Platform Code Review)
+    # ================================
+    neo4j_uri: str = Field(
+        default="bolt://localhost:7687",
+        description="Neo4j Bolt connection URI (use bolt://neo4j:7687 in Docker)",
+    )
+    neo4j_user: str = Field(
+        default="neo4j",
+        description="Neo4j database username",
+    )
+    neo4j_password: str = Field(
+        default="memoria2026",
+        description="Neo4j database password",
+    )
+    neo4j_database: str = Field(
+        default="neo4j",
+        description="Neo4j database name (default: neo4j)",
     )
 
 

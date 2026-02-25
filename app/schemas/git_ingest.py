@@ -6,7 +6,7 @@ Pydantic models for Git repository ingestion endpoint request/response validatio
 
 from typing import Any, Dict, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, model_validator
 
 
 class GitIngestRequest(BaseModel):
@@ -14,19 +14,24 @@ class GitIngestRequest(BaseModel):
     Request model for the /ingest/git endpoint.
     
     Attributes:
-        repo_url: GitHub or GitLab repository URL.
+        repo_url: GitHub or GitLab repository URL (or local path if local_path=True).
         branch: The branch to clone (default: "main").
+        local_path: If True, repo_url is treated as a local directory path.
     """
     
     repo_url: str = Field(
         ...,
-        description="Git repository URL (GitHub or GitLab)",
-        examples=["https://github.com/user/flutter-app", "https://gitlab.com/user/project"],
+        description="Git repository URL (or local directory path if local_path=True)",
+        examples=["https://github.com/user/flutter-app", "/Users/name/projects/my-repo"],
     )
     branch: str = Field(
         default="main",
-        description="The branch to clone",
+        description="The branch to clone (ignored for local_path ingestion)",
         examples=["main", "develop", "feature/new-ui"],
+    )
+    local_path: bool = Field(
+        default=False,
+        description="If True, repo_url is a local directory path (skip cloning)",
     )
     clone_url: Optional[str] = Field(
         default=None,
@@ -43,36 +48,38 @@ class GitIngestRequest(BaseModel):
         description="Phase 3.5.1: Per-file context mapping (file_path -> MR context string)",
         examples=[{"lib/login.dart": "MR!1: Feature Login | MR!3: Hotfix Auth"}],
     )
+    project_tag: Optional[str] = Field(
+        default=None,
+        description="Project tag for @mentions filtering (e.g., 'camera-sdk', 'camera-flutter')",
+        examples=["camera-sdk", "camera-flutter", "backend-api"],
+    )
     
-    @field_validator("repo_url")
-    @classmethod
-    def validate_repo_url(cls, v: str) -> str:
-        """Validate that the URL looks like a Git repository (GitHub or GitLab)."""
-        v = v.strip()
+    @model_validator(mode='after')
+    def validate_git_url_format(self) -> 'GitIngestRequest':
+        """Validate URL format only for non-local paths."""
+        # Skip validation for local paths
+        if self.local_path:
+            return self
         
-        # Check for common Git URL patterns (supports custom GitLab instances)
-        valid_patterns = [
-            "https://",
-            "http://",
-            "git@",
-        ]
+        # Validate Git URL format
+        repo_url = self.repo_url.strip()
+        valid_patterns = ["https://", "http://", "git@"]
         
-        if not any(v.startswith(prefix) for prefix in valid_patterns):
+        if not any(repo_url.startswith(prefix) for prefix in valid_patterns):
             raise ValueError(
                 "Invalid Git URL. Must start with https://, http://, or git@"
             )
         
-        # Additional check: should contain a domain and path
-        if "://" in v:
-            # HTTPS/HTTP URL
-            if not ("/" in v.split("://")[1]):
+        # Additional validation for HTTPS/HTTP URLs
+        if "://" in repo_url:
+            if not ("/" in repo_url.split("://")[1]):
                 raise ValueError("Invalid Git URL. Missing repository path")
-        elif v.startswith("git@"):
-            # SSH URL
-            if ":" not in v:
+        # Additional validation for SSH URLs
+        elif repo_url.startswith("git@"):
+            if ":" not in repo_url:
                 raise ValueError("Invalid Git SSH URL. Expected format: git@host:user/repo")
         
-        return v
+        return self
     
     model_config = {
         "json_schema_extra": {

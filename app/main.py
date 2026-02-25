@@ -14,10 +14,12 @@ from typing import Any, AsyncGenerator, Dict
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
-from app.api import chat, deps, ingest, ingest_doc, project_manager
+from app.api import chat, deps, feedback, ingest, ingest_doc, metadata, project_manager, review
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
+from app.core.neo4j_driver import close_neo4j_driver, get_neo4j_driver
 from app.services.embedding_service import (
     init_embedding_service,
     shutdown_embedding_service,
@@ -60,6 +62,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Yields:
         None: Control is passed to the application.
     """
+    
     settings = get_settings()
 
     # ================================
@@ -69,8 +72,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Qdrant URL: %s", settings.qdrant_url)
     logger.info("Collection: %s", settings.collection_name)
     logger.info("Embedding Model: %s", settings.embedding_model_name)
+    
 
     try:
+        
         # Initialize vector store service
         vector_service = await init_vector_service(settings)
         logger.info("Vector service initialized successfully")
@@ -78,6 +83,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # Log collection status
         health = await vector_service.health_check()
         logger.info("Qdrant connected - Collections: %s", health["collections"])
+        
 
         # Initialize embedding service (loads ML models)
         logger.info("Loading embedding models (this may take a moment)...")
@@ -92,18 +98,33 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await init_gitlab_service(settings)
         logger.info("GitLab service initialized successfully")
 
+        # Initialize Neo4j driver (Phase 4: Graph RAG)
+        
+        try:
+            neo4j_driver = await get_neo4j_driver()
+            neo4j_health = await neo4j_driver.health_check()
+            logger.info("Neo4j connected successfully: %s", neo4j_health)
+            
+        except Exception as neo4j_error:
+            logger.warning("Neo4j initialization failed (optional feature): %s", neo4j_error)
+            
+
     except Exception as e:
         logger.error("Failed to initialize services: %s", str(e))
+        
+        
         # Allow app to start even if services are not available
         # Health check will report unhealthy status
         logger.warning("Application starting in degraded mode")
 
+    
     yield
 
     # ================================
     # Shutdown
     # ================================
     logger.info("Shutting down Team Brain API...")
+    await close_neo4j_driver()
     await shutdown_gitlab_service()
     await shutdown_rag_engine()
     await shutdown_embedding_service()
@@ -155,6 +176,16 @@ def create_app() -> FastAPI:
         tags=["Chat"],
     )
     app.include_router(
+        feedback.router,
+        prefix="/api/v1",
+        tags=["Feedback"],
+    )
+    app.include_router(
+        metadata.router,
+        prefix="/api/v1",
+        tags=["Metadata"],
+    )
+    app.include_router(
         ingest.router,
         prefix="/api/v1",
         tags=["Ingestion"],
@@ -167,6 +198,22 @@ def create_app() -> FastAPI:
         ingest_doc.router,
         tags=["Document Ingestion"],
     )
+    
+    # Phase 4: Cross-Platform Code Review (Graph RAG)
+    app.include_router(
+        review.router,
+        prefix="/api/v1",
+        tags=["Code Review"],
+    )
+
+    # ================================
+    # Static Files (Graph Visualization)
+    # ================================
+    try:
+        app.mount("/static", StaticFiles(directory="app/static"), name="static")
+        logger.info("Static files mounted at /static")
+    except Exception as e:
+        logger.warning("Failed to mount static files: %s", e)
 
     # ================================
     # Health Check Endpoint
@@ -179,10 +226,12 @@ def create_app() -> FastAPI:
         Returns:
             Dict with health status and component information.
         """
+        
         try:
             vector_service = await get_vector_service()
             qdrant_health = await vector_service.health_check()
 
+            
             return {
                 "status": "healthy",
                 "version": "0.1.0",
@@ -193,6 +242,8 @@ def create_app() -> FastAPI:
             }
         except Exception as e:
             logger.error("Health check failed: %s", str(e))
+            
+            
             return {
                 "status": "unhealthy",
                 "version": "0.1.0",
@@ -217,6 +268,11 @@ def create_app() -> FastAPI:
             "message": "Welcome to Team Brain API",
             "docs": "/docs",
             "health": "/health",
+            "visualization": "/static/graph_visualization.html",
+            "features": {
+                "rag": "Retrieval-Augmented Generation",
+                "graph_review": "Cross-Platform Code Review (Neo4j)",
+            },
         }
 
     return app

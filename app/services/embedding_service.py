@@ -2,7 +2,7 @@
 Embedding Service Module.
 
 Provides dense and sparse embedding generation using Voyage AI or local models.
-Supports reranking via Voyage AI rerank-lite-1.
+Supports reranking via Voyage AI rerank-2.5-lite.
 
 Phase 3.8.1: SOTA Stack with Voyage AI integration.
 """
@@ -268,7 +268,7 @@ class EmbeddingService:
         top_k: int = 5,
     ) -> List[Dict[str, Any]]:
         """
-        Rerank documents using Voyage AI rerank-lite-1.
+        Rerank documents using Voyage AI rerank-2.5-lite.
 
         Args:
             query: The search query.

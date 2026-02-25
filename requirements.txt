@@ -23,13 +23,13 @@ python-dotenv>=1.0.1
 qdrant-client>=1.8.0
 
 # ================================
-# LangChain Framework (PINNED for stability)
+# LangChain Framework (UPGRADED for langgraph compatibility)
 # ================================
-langchain==0.2.0
-langchain-core>=0.2.2,<0.3.0  # langchain-openai 0.1.8 requires >=0.2.2
-langchain-community==0.2.0
-langchain-openai==0.1.8  # Compatible with langchain-core 0.2.0
-langchain-huggingface==0.0.3
+langchain>=0.3.0
+langchain-core>=0.3.0
+langchain-community>=0.3.0
+langchain-openai>=0.2.0
+langchain-huggingface>=0.1.0
 
 # ================================
 # Embeddings (PINNED for stability)
@@ -83,15 +83,15 @@ filelock>=3.13.0
 # CRITICAL: Pin numpy < 2.0 to avoid binary incompatibility
 numpy<2.0.0
 
-# Docling ecosystem (PDF/Excel parsing)
-docling==1.16.0
-docling-core>=1.0.0
+# Docling ecosystem (PDF/Excel parsing) - DISABLED for Python 3.13
+# docling==1.16.0  # Requires Python <3.13
+# docling-core>=1.0.0
 
 # PDF Parsing (Pivot Strategy - Stable Alternative)
 pypdf>=3.0.0  # Required by PyPDFLoader (LangChain)
 
 # Local LLM & Structured Extraction
-ollama==0.4.3
+# ollama==0.4.3  # Optional - skip if not needed
 instructor>=1.3.0  # Replaces langextract for structured extraction
 
 # Utilities
@@ -104,3 +104,23 @@ tenacity>=8.2.0
 # ================================
 streamlit>=1.32.0
 requests>=2.31.0
+
+# ================================
+# Neo4j Graph Database (Phase 4: Cross-Platform Code Review)
+# ================================
+neo4j>=5.16.0
+
+# ================================
+# Multi-Agent Orchestration (Phase 4)
+# ================================
+langgraph>=0.2.0
+langchain-experimental>=0.3.0
+
+# ================================
+# Code Parsing (Phase 4)
+# CRITICAL: tree-sitter requires C compiler (gcc, g++, make) in Docker
+# Version compatibility: tree-sitter 0.21.x works with tree-sitter-languages 1.10.x
+# ================================
+# tree-sitter-language-pack includes 165+ languages (Dart, Kotlin, etc.)
+# Released Nov 2025 - more comprehensive than tree-sitter-languages
+tree-sitter-language-pack>=0.13.0

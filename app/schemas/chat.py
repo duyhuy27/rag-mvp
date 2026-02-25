@@ -95,6 +95,8 @@ class ChatResponse(BaseModel):
         answer: The AI-generated response.
         sources: List of source documents used for context.
         model: The LLM model used for generation.
+        reasoning_trace: Step-by-step reasoning for transparency (optional).
+        graph_context: Graph relationships used in context (optional).
     """
 
     answer: str = Field(
@@ -109,6 +111,30 @@ class ChatResponse(BaseModel):
         ...,
         description="The LLM model used for generation",
         json_schema_extra={"example": "anthropic/claude-3-haiku"},
+    )
+    reasoning_trace: Optional[List[str]] = Field(
+        default=None,
+        description="Step-by-step reasoning trace for transparency",
+    )
+    graph_context: Optional[str] = Field(
+        default=None,
+        description="Graph relationships used in context",
+    )
+    needs_clarification: Optional[bool] = Field(
+        default=False,
+        description="Whether additional context is required before answering",
+    )
+    clarification_questions: Optional[List[str]] = Field(
+        default=None,
+        description="Clarification questions for the user",
+    )
+    context_gaps: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Detected context gaps and confidence info",
+    )
+    visualization_queries: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Method/channel pairs to query in Graph Visualization (demo)",
     )
 
     model_config = {
@@ -130,3 +156,84 @@ class ChatResponse(BaseModel):
             ]
         }
     }
+
+
+class ChatHistoryMessage(BaseModel):
+    """
+    Single chat message used for history persistence and UI replay.
+
+    This matches the structure expected by the Streamlit UI:
+    - role: "user" or "assistant"
+    - content: Message text
+    - original_query: Raw user query text (for feedback)
+    - is_deep: Whether the message belongs to deep-search mode
+    - sources, reasoning_trace, graph_context: Optional metadata
+    """
+
+    role: str = Field(
+        ...,
+        description="Role of the message author ('user' or 'assistant')",
+        json_schema_extra={"example": "user"},
+    )
+    content: str = Field(
+        ...,
+        description="Message text content",
+    )
+    original_query: Optional[str] = Field(
+        default=None,
+        description="Original user query text (for feedback reference)",
+    )
+    is_deep: Optional[bool] = Field(
+        default=False,
+        description="Whether this message is part of a deep-search turn",
+    )
+    sources: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Optional list of source documents (assistant messages only)",
+    )
+    reasoning_trace: List[str] = Field(
+        default_factory=list,
+        description="Optional reasoning trace from the model",
+    )
+    graph_context: Optional[str] = Field(
+        default=None,
+        description="Graph context summary used for this answer (assistant messages)",
+    )
+    timestamp: Optional[str] = Field(
+        default=None,
+        description="UTC timestamp when the message was created (ISO 8601)",
+    )
+    visualization_queries: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Method/channel pairs for Graph Visualization (demo)",
+    )
+
+
+class ChatHistoryResponse(BaseModel):
+    """
+    Response model for chat history endpoint.
+
+    Attributes:
+        messages: Ordered list of chat history messages.
+    """
+
+    messages: List[ChatHistoryMessage] = Field(
+        default_factory=list,
+        description="Ordered chat history messages (oldest to newest)",
+    )
+
+
+class ChatHistoryResetResponse(BaseModel):
+    """
+    Response model for chat history reset/delete endpoint.
+
+    Attributes:
+        message: Confirmation message.
+    """
+
+    message: str = Field(
+        ...,
+        description="Confirmation that chat history was cleared",
+        json_schema_extra={"example": "Chat history cleared."},
+    )
+

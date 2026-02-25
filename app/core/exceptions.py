@@ -121,6 +121,24 @@ class EmbeddingException(TeamBrainException):
         )
 
 
+class DatabaseError(TeamBrainException):
+    """Exception raised for database (Neo4j, PostgreSQL) errors."""
+
+    def __init__(self, message: str, details: Dict[str, Any] | None = None) -> None:
+        """
+        Initialize database exception.
+
+        Args:
+            message: Human-readable error message.
+            details: Optional additional details about the error.
+        """
+        super().__init__(
+            message=message,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            details=details,
+        )
+
+
 async def team_brain_exception_handler(
     request: Request, exc: TeamBrainException
 ) -> JSONResponse:

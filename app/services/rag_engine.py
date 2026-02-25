@@ -58,19 +58,17 @@ class RAGEngine:
             return
 
         try:
-            # Use the model from settings, defaulting to free Gemini model
-            model = self.settings.llm_model
-            if not model or model == "anthropic/claude-3-haiku":
-                model = "google/gemini-2.0-flash-exp:free"
-
+            # Use the model from settings (or fallback to Claude Haiku)
+            model = self.settings.llm_model or "anthropic/claude-3-haiku"
+            
             logger.info("Initializing RAGEngine with model: %s", model)
 
             self._llm = ChatOpenAI(
                 base_url="https://openrouter.ai/api/v1",
                 api_key=self.settings.openrouter_api_key,
                 model=model,
-                temperature=0.1,  # Low temperature for strict logic enforcement
-                max_tokens=1000,
+                temperature=self.settings.llm_temperature,  # From .env config
+                max_tokens=self.settings.llm_max_tokens,    # From .env config
             )
 
             self._initialized = True
@@ -105,6 +103,7 @@ class RAGEngine:
         self,
         query: str,
         context_chunks: List[str],
+        flow_type_hint: Optional[str] = None,
     ) -> str:
         """
         Generate an answer based on the query and context chunks.
@@ -115,6 +114,8 @@ class RAGEngine:
         Args:
             query: The user's question.
             context_chunks: List of relevant text chunks from retrieval.
+            flow_type_hint: Optional detected flow type (e.g. 'bridge',
+                'be_first_notify') to guide the LLM's analysis structure.
 
         Returns:
             str: The generated answer text.
@@ -132,8 +133,24 @@ class RAGEngine:
             # Build the context string from chunks
             context = "\n\n---\n\n".join(context_chunks) if context_chunks else "No context provided."
 
+            # Build flow type hint for prompt
+            hint_text = "Not detected (analyze context to determine flow type)"
+            if flow_type_hint:
+                _FLOW_TYPE_LABELS = {
+                    "bridge": "Bridge (Flutter → MethodChannel camera → Native SDK)",
+                    "be_first_notify": "BE-first + notify (API Backend trước → thành công → channel báo Native refresh)",
+                    "direct_sdk": "Direct SDK (Controller → Session/SDK trực tiếp)",
+                    "api_only": "API-only (HTTP/Repository, không liên quan Native SDK)",
+                    "navigation_or_onehome": "Navigation (channel onehome cho navigation/UI control)",
+                }
+                hint_text = _FLOW_TYPE_LABELS.get(flow_type_hint, flow_type_hint)
+
             # Use MEMORIA architecture prompt template
-            user_prompt = CHAT_PROMPT_TEMPLATE.format(context=context, query=query)
+            user_prompt = CHAT_PROMPT_TEMPLATE.format(
+                context=context,
+                query=query,
+                flow_type_hint=hint_text,
+            )
 
             # Create messages with MEMORIA System Prompt
             messages = [
@@ -162,45 +179,6 @@ class RAGEngine:
                 details={"query": query[:100], "error": str(e)},
             ) from e
 
-    async def retrieve_and_generate(
-        self,
-        query: str,
-        context_filter: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """
-        Perform RAG: retrieve relevant documents and generate response.
-
-        Note: This method is a simplified version for backwards compatibility.
-        The full RAG pipeline is handled in the chat endpoint.
-
-        Args:
-            query: The user's query string.
-            context_filter: Optional filter conditions for retrieval.
-
-        Returns:
-            Dict containing 'answer', 'sources', and metadata.
-        """
-        # This method is kept for backwards compatibility
-        # The full RAG pipeline is now in the chat endpoint
-        logger.warning(
-            "retrieve_and_generate is deprecated. Use chat endpoint for full RAG."
-        )
-
-        try:
-            answer = await self.generate_answer(query, [])
-            return {
-                "answer": answer,
-                "sources": [],
-                "model": self.settings.llm_model,
-            }
-        except RAGEngineException:
-            raise
-        except Exception as e:
-            logger.error("retrieve_and_generate failed: %s", str(e))
-            raise RAGEngineException(
-                message="RAG pipeline failed",
-                details={"error": str(e)},
-            ) from e
 
 
 # Global instance for dependency injection

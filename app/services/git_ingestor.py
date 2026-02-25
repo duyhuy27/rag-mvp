@@ -12,6 +12,7 @@ Features:
 - Automatic cleanup of temporary files
 """
 
+import asyncio  # Phase 4: AST chunking timeout
 import hashlib  # Phase 3.6: Clone path sanitization
 import logging
 import re  # Phase 3.8: Code Structure Extraction
@@ -22,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from langchain.text_splitter import Language, RecursiveCharacterTextSplitter
+from langchain_text_splitters import Language, RecursiveCharacterTextSplitter
 
 from scripts.local_git_analyzer import LocalGitAnalyzer
 
@@ -33,6 +34,8 @@ from app.schemas.repo_config import RepoConfig  # NEW: Phase 3.6
 from app.services.embedding_service import EmbeddingService, get_embedding_service
 from app.services.project_service import ProjectService  # NEW: Phase 3.7.3
 from app.services.vector_store import VectorService, get_vector_service
+from app.services.ast_chunker import ASTChunker  # NEW: Phase 4 (Week 2)
+from app.services.code_parser import CodeParser  # NEW: Phase 4 (Week 2)
 from app.core.config import get_settings
 
 # Configure module logger
@@ -364,6 +367,14 @@ class GitIngestor:
         self._activity_logger = ActivityLogger()  # Phase 3.5
         self.task_id: str = str(uuid.uuid4())
         
+        # Phase 4: AST-based chunking
+        self._code_parser = CodeParser()
+        self._ast_chunker = ASTChunker(
+            code_parser=self._code_parser,
+            max_chunk_size=get_settings().chunk_size,
+            timeout_seconds=2.0,
+        )
+        
         # Statistics for logging
         self._stats: Dict[str, int] = {
             "files_processed": 0,
@@ -372,6 +383,12 @@ class GitIngestor:
             "files_skipped_encoding": 0,
             "chunks_created": 0,
             "dart_files_processed": 0,
+            # Phase 4: AST chunking stats
+            "ast_success_count": 0,
+            "ast_timeout_count": 0,
+            "ast_syntax_error_count": 0,
+            "ast_error_count": 0,
+            "character_fallback_count": 0,
         }
     
     async def _get_vector_service(self) -> VectorService:
@@ -704,66 +721,135 @@ class GitIngestor:
     # Chunking Functions
     # ==================================
     
-    def get_text_splitter(self, file_path: Path) -> RecursiveCharacterTextSplitter:
+    async def get_chunks(self, file_path: Path, content: str) -> List[Dict[str, Any]]:
         """
-        Get the appropriate text splitter for a file.
+        Get chunks using AST-based strategy with robust fallback.
+        
+        Phase 4 (Week 2): AST-aware chunking that respects code boundaries.
+        
+        CRITICAL: Includes timeout (2s) and exception handling to prevent crashes.
         
         Priority order:
-        1. Dart files -> Custom DART_SEPARATORS (Deep Context Aware)
-        2. Config files -> Standard text splitter
-        3. Known code files -> LangChain language-aware splitter
-        4. Unknown -> Standard text splitter
+        1. Code files (.dart, .kt, .java, .py, .js, .ts) -> AST-based chunking
+        2. Config files (yaml, json, md) -> Character-based chunking
+        3. Fallback -> Character-based chunking
         
         Args:
             file_path: Path to the file.
+            content: File content as string.
             
         Returns:
-            Configured RecursiveCharacterTextSplitter instance.
+            List of chunk dictionaries with keys: content, line_start, line_end,
+            chunk_type, function_name, ast_node_type.
+        """
+        extension = file_path.suffix.lower()
+        language = self.detect_language(file_path)
+        
+        # Try AST-based chunking for code files
+        if extension in [".dart", ".kt", ".java", ".swift", ".py", ".js", ".ts", ".tsx", ".go", ".rs"]:
+            try:
+                # ⚠️ CRITICAL: Add 2-second timeout to prevent hanging on huge files
+                chunks = await self._ast_chunker.chunk_by_ast(
+                    content=content,
+                    language=language,
+                    file_path=str(file_path),
+                )
+                
+                self._stats["ast_success_count"] += 1
+                logger.debug(
+                    f"✅ AST chunking successful for {file_path.name}: "
+                    f"{len(chunks)} chunks created"
+                )
+                return chunks
+            
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"⏱️ AST parsing timeout for {file_path.name} (>2s). "
+                    f"Falling back to character chunking."
+                )
+                self._stats["ast_timeout_count"] += 1
+            
+            except SyntaxError as e:
+                logger.warning(
+                    f"⚠️ Syntax error in {file_path.name}: {e}. "
+                    f"Using character chunking (file may have compile errors)."
+                )
+                self._stats["ast_syntax_error_count"] += 1
+            
+            except Exception as e:
+                logger.error(
+                    f"❌ AST chunking failed for {file_path.name}: {e}. "
+                    f"Falling back to character chunking."
+                )
+                self._stats["ast_error_count"] += 1
+        
+        # Fallback to character-based chunking
+        self._stats["character_fallback_count"] += 1
+        return self._character_chunk(file_path, content)
+    
+    def _character_chunk(self, file_path: Path, content: str) -> List[Dict[str, Any]]:
+        """
+        Fallback: Character-based chunking using the old text splitter logic.
+        
+        Args:
+            file_path: Path to the file.
+            content: File content.
+        
+        Returns:
+            List of chunk dictionaries.
         """
         file_name = file_path.name
         extension = file_path.suffix.lower()
         settings = get_settings()
         
-        # === DART SPECIAL HANDLING ===
-        # Use custom deep-context-aware separators for Flutter/Dart
+        # Get appropriate splitter based on file type
         if extension == ".dart":
-            logger.debug("Using DART custom splitter for: %s", file_name)
-            return RecursiveCharacterTextSplitter(
+            splitter = RecursiveCharacterTextSplitter(
                 separators=DART_SEPARATORS,
                 chunk_size=settings.chunk_size,
                 chunk_overlap=settings.chunk_overlap,
                 length_function=len,
                 is_separator_regex=False,
             )
-        
-        # === CONFIG FILES ===
-        # Important config files use regular text splitting to preserve structure
-        if file_name in IMPORTANT_CONFIG_FILES:
-            logger.debug("Using text splitter for config file: %s", file_name)
-            return RecursiveCharacterTextSplitter(
+        elif file_name in IMPORTANT_CONFIG_FILES:
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=settings.chunk_size,
+                chunk_overlap=settings.chunk_overlap,
+                length_function=len,
+            )
+        elif extension in LANGUAGE_MAPPING:
+            language = LANGUAGE_MAPPING[extension]
+            splitter = RecursiveCharacterTextSplitter.from_language(
+                language=language,
+                chunk_size=settings.chunk_size,
+                chunk_overlap=settings.chunk_overlap,
+            )
+        else:
+            splitter = RecursiveCharacterTextSplitter(
                 chunk_size=settings.chunk_size,
                 chunk_overlap=settings.chunk_overlap,
                 length_function=len,
             )
         
-        # === LANGCHAIN SUPPORTED LANGUAGES ===
-        # Use language-aware splitter for known code files
-        if extension in LANGUAGE_MAPPING:
-            language = LANGUAGE_MAPPING[extension]
-            logger.debug("Using %s splitter for: %s", language.value, file_name)
-            return RecursiveCharacterTextSplitter.from_language(
-                language=language,
-                chunk_size=settings.chunk_size,
-                chunk_overlap=settings.chunk_overlap,
-            )
+        # Split into text chunks
+        text_chunks = splitter.split_text(content)
         
-        # === DEFAULT ===
-        # Standard text splitter for unknown file types
-        return RecursiveCharacterTextSplitter(
-            chunk_size=settings.chunk_size,
-            chunk_overlap=settings.chunk_overlap,
-            length_function=len,
-        )
+        # Convert to chunk dictionaries
+        chunks = []
+        current_line = 1
+        for i, chunk_text in enumerate(text_chunks):
+            lines_in_chunk = chunk_text.count('\n') + 1
+            chunks.append({
+                "content": chunk_text,
+                "line_start": current_line,
+                "line_end": current_line + lines_in_chunk - 1,
+                "chunk_type": "paragraph",
+                "function_name": None,
+                "ast_node_type": "text",
+            })
+            current_line += lines_in_chunk
+        
+        return chunks
     
     def detect_language(self, file_path: Path) -> str:
         """
@@ -1118,15 +1204,18 @@ class GitIngestor:
         
         try:
             # Step 1: Clone repository (full clone for git diff)
-            actual_clone_url = clone_url if clone_url else repo_url
-            
-            # Prepare authentication for private repos
-            settings = get_settings()
-            auth_url = actual_clone_url
-            if settings.gitlab_token:
-                 # Inject token into URL: https://oauth2:TOKEN@gitlab.com/...
-                scheme, rest = actual_clone_url.split("://", 1)
-                auth_url = f"{scheme}://oauth2:{settings.gitlab_token}@{rest}"
+            # If clone_url is provided, it already has authentication (from GitLabService.construct_clone_url)
+            # Only inject token if using repo_url directly
+            if clone_url:
+                auth_url = clone_url  # Already authenticated
+            else:
+                # Prepare authentication for private repos
+                settings = get_settings()
+                auth_url = repo_url
+                if settings.gitlab_token:
+                     # Inject token into URL: https://oauth2:TOKEN@gitlab.com/...
+                    scheme, rest = repo_url.split("://", 1)
+                    auth_url = f"{scheme}://oauth2:{settings.gitlab_token}@{rest}"
 
             import git
             clone_path = Path(TEMP_REPOS_DIR) / f"{repo_name}_{self.task_id[:8]}"
@@ -1212,7 +1301,7 @@ class GitIngestor:
                 self.cleanup_git_folder(repo_path)
                 
                 # Run full ingest (with Phase 3.5.3 metadata)
-                chunks = self.walk_and_process_files(
+                chunks = await self.walk_and_process_files(
                     repo_path, repo_name, branch, file_context_dict, final_project_tag
                 )
                 
@@ -1310,7 +1399,7 @@ class GitIngestor:
                 
                 # Remove .git and run full ingest (fallback mode)
                 self.cleanup_git_folder(repo_path)
-                chunks = self.walk_and_process_files(
+                chunks = await self.walk_and_process_files(
                     repo_path, repo_name, branch, file_context_dict, final_project_tag
                 )
                 
@@ -1414,9 +1503,8 @@ class GitIngestor:
                 if content is None or not content.strip():
                     continue
                 
-                # Get splitter and chunk
-                splitter = self.get_text_splitter(file_path_obj)
-                file_chunks = splitter.split_text(content)
+                # Get chunks using AST-based chunking (Phase 4)
+                file_chunk_dicts = await self.get_chunks(file_path_obj, content)
                 
                 # Detect language
                 language = self.detect_language(file_path_obj)
@@ -1427,7 +1515,11 @@ class GitIngestor:
                     "repo_name": repo_name,
                     "branch": branch,
                     "file_path": file_path,
+                    "absolute_file_path": str(file_path_obj),  # CRITICAL FIX: Save absolute path for Adaptive Context
                     "language": language,
+                    # Phase 4: Adaptive Context Loading - File size metadata
+                    "file_line_count": content.count('\n') + 1,
+                    "file_size_bytes": len(content.encode('utf-8')),
                 }
                 
                 # === Phase 3.6: Multi-Repo Infrastructure (Incremental Mode) ===
@@ -1487,18 +1579,24 @@ class GitIngestor:
                     # Fallback to global context description
                     base_metadata["context_description"] = context_description
                 
-                # Create chunks
-                for i, chunk_content in enumerate(file_chunks):
+                # Create chunks (Phase 4: Enhanced with AST metadata)
+                for i, chunk_dict in enumerate(file_chunk_dicts):
                     chunk_doc = {
                         **base_metadata,
-                        "content": chunk_content,
+                        # Phase 4: AST metadata
+                        "chunk_type": chunk_dict.get("chunk_type", "paragraph"),
+                        "function_name": chunk_dict.get("function_name"),
+                        "line_start": chunk_dict.get("line_start"),
+                        "line_end": chunk_dict.get("line_end"),
+                        "ast_node_type": chunk_dict.get("ast_node_type"),
+                        "content": chunk_dict.get("content", ""),
                         "chunk_id": i,
-                        "total_chunks": len(file_chunks),
+                        "total_chunks": len(file_chunk_dicts),
                     }
                     chunks.append(chunk_doc)
                 
                 self._stats["files_processed"] += 1
-                self._stats["chunks_created"] += len(file_chunks)
+                self._stats["chunks_created"] += len(file_chunk_dicts)
             
             # Step 8: Generate embeddings and index new chunks
             chunks_added_count = 0
@@ -1549,7 +1647,7 @@ class GitIngestor:
     # Main Processing Pipeline
     # ==================================
     
-    def walk_and_process_files(
+    async def walk_and_process_files(
         self,
         repo_path: Path,
         repo_name: str,
@@ -1603,9 +1701,8 @@ class GitIngestor:
                 if not content.strip():
                     continue
                 
-                # Get appropriate splitter and chunk the content
-                splitter = self.get_text_splitter(file_path)
-                file_chunks = splitter.split_text(content)
+                # Get chunks using AST-based chunking (Phase 4)
+                file_chunk_dicts = await self.get_chunks(file_path, content)
                 
                 # Detect language for metadata
                 language = self.detect_language(file_path)
@@ -1617,7 +1714,11 @@ class GitIngestor:
                     "repo_name": repo_name,
                     "branch": branch,
                     "file_path": relative_path,
+                    "absolute_file_path": str(file_path),  # CRITICAL FIX: Save absolute path for Adaptive Context
                     "language": language,
+                    # Phase 4: Adaptive Context Loading - File size metadata
+                    "file_line_count": content.count('\n') + 1,
+                    "file_size_bytes": len(content.encode('utf-8')),
                 }
                 
                 # === Phase 3.6: Multi-Repo Infrastructure ===
@@ -1677,132 +1778,33 @@ class GitIngestor:
                         len(git_context["commit_messages"]),
                     )
                 
-                # Create chunk documents with metadata
-                for i, chunk_content in enumerate(file_chunks):
+                # Create chunk documents with metadata (Phase 4: Enhanced with AST metadata)
+                for i, chunk_dict in enumerate(file_chunk_dicts):
                     chunk_doc = {
                         **base_metadata,
-                        "content": chunk_content,
+                        # Phase 4: AST metadata
+                        "chunk_type": chunk_dict.get("chunk_type", "paragraph"),
+                        "function_name": chunk_dict.get("function_name"),
+                        "line_start": chunk_dict.get("line_start"),
+                        "line_end": chunk_dict.get("line_end"),
+                        "ast_node_type": chunk_dict.get("ast_node_type"),
+                        "content": chunk_dict.get("content", ""),
                         "chunk_id": i,
-                        "total_chunks": len(file_chunks),
+                        "total_chunks": len(file_chunk_dicts),
                     }
                     chunks.append(chunk_doc)
                 
                 self._stats["files_processed"] += 1
-                self._stats["chunks_created"] += len(file_chunks)
+                self._stats["chunks_created"] += len(file_chunk_dicts)
                 
                 logger.debug(
                     "Processed %s: %d chunks (%s)",
                     relative_path,
-                    len(file_chunks),
+                    len(file_chunk_dicts),
                     language,
                 )
         
         return chunks
-    
-    async def ingest(
-        self,
-        repo_url: str,
-        branch: str = "main",
-    ) -> Dict[str, Any]:
-        """
-        Main ingestion pipeline.
-        
-        Orchestrates the complete flow:
-        1. Clone repository
-        2. Clean .git folder
-        3. Process all files
-        4. Generate embeddings
-        5. Index into vector store
-        6. Cleanup (guaranteed via finally)
-        
-        Args:
-            repo_url: GitHub repository URL.
-            branch: Branch to clone.
-            
-        Returns:
-            Dict with ingestion statistics.
-        """
-        repo_path: Optional[Path] = None
-        repo_name = self.extract_repo_name(repo_url)
-        
-        try:
-            # Step 1: Clone repository
-            repo_path = self.clone_repository(repo_url, branch)
-            
-            # Step 2: Remove .git folder to save space
-            self.cleanup_git_folder(repo_path)
-            
-            # Step 3: Walk and process files
-            logger.info("Processing files in repository...")
-            chunks = self.walk_and_process_files(repo_path, repo_name, branch)
-            
-            if not chunks:
-                logger.warning("No processable files found in repository")
-                return {
-                    "task_id": self.task_id,
-                    "status": "completed",
-                    "repo_name": repo_name,
-                    "branch": branch,
-                    "documents_processed": 0,
-                    "message": "No processable files found",
-                    "stats": self._stats,
-                }
-            
-            logger.info(
-                "Prepared %d chunks from %d files (%d Dart files)",
-                len(chunks),
-                self._stats["files_processed"],
-                self._stats["dart_files_processed"],
-            )
-            
-            # Step 4: Generate embeddings
-            embedding_service = await self._get_embedding_service()
-            texts = [chunk["content"] for chunk in chunks]
-            
-            logger.info("Generating embeddings for %d chunks...", len(texts))
-            embeddings = await embedding_service.embed_texts(texts)
-            
-            # Step 5: Index into vector store
-            vector_service = await self._get_vector_service()
-            
-            logger.info("Indexing into vector store...")
-            documents_added = await vector_service.add_documents(
-                documents=chunks,
-                dense_vectors=embeddings["dense"],
-                sparse_vectors=embeddings["sparse"],
-            )
-            
-            logger.info(
-                "Successfully ingested %d documents from %s",
-                documents_added,
-                repo_name,
-            )
-            
-            return {
-                "task_id": self.task_id,
-                "status": "completed",
-                "repo_name": repo_name,
-                "branch": branch,
-                "documents_processed": documents_added,
-                "message": f"Successfully ingested {documents_added} chunks",
-                "stats": self._stats,
-            }
-            
-        except Exception as e:
-            logger.error("Ingestion failed: %s", str(e))
-            return {
-                "task_id": self.task_id,
-                "status": "failed",
-                "repo_name": repo_name,
-                "branch": branch,
-                "error": str(e),
-                "stats": self._stats,
-            }
-            
-        finally:
-            # Step 6: Cleanup (guaranteed)
-            if repo_path is not None:
-                self.cleanup_repo(repo_path)
 
 
 # ==================================
@@ -1818,21 +1820,25 @@ async def run_git_ingestion(
     context_description: Optional[str] = None,
     file_context_map: Optional[Dict[str, str]] = None,
     project_tag: Optional[str] = None,  # NEW: Phase 3.7.3
+    local_path: bool = False,  # NEW: Local directory ingestion
 ) -> Dict[str, Any]:
     """
     Run git ingestion as a background task (Phase 3: Smart Mode).
+    
+    NEW: Supports local_path=True for ingesting from local directories.
     
     This function is designed to be called from FastAPI's BackgroundTasks.
     Automatically detects Full vs Incremental mode using StateManager.
     
     Args:
-        repo_url: GitHub repository URL.
-        branch: Branch to clone.
+        repo_url: GitHub repository URL or local directory path.
+        branch: Branch to clone (ignored if local_path=True).
         task_id: Optional task ID for tracking.
         clone_url: Optional authenticated clone URL (GitLab Enterprise).
         context_description: Optional context metadata for RAG (fallback).
         file_context_map: Phase 3.5.1 per-file context mapping.
         project_tag: Phase 3.7.3 explicit project tag override.
+        local_path: If True, repo_url is a local directory (skip cloning).
         
     Returns:
         Dict with ingestion results and mode stats.
@@ -1841,6 +1847,8 @@ async def run_git_ingestion(
     from app.core.state_manager import StateManager
     from app.schemas.repo_config import RepoConfig, RepoCategory
     from app.core.task_manager import get_task_manager  # NEW: Phase 3.8.1
+    from pathlib import Path as PathlibPath
+
 
     # Get Task Manager instance
     task_manager = get_task_manager()
@@ -1873,13 +1881,19 @@ async def run_git_ingestion(
     if task_id:
         ingestor.task_id = task_id
     
-    repo_name = GitIngestor.extract_repo_name(repo_url)
+    # Extract repo name
+    if local_path:
+        repo_name = PathlibPath(repo_url).name
+    else:
+        repo_name = GitIngestor.extract_repo_name(repo_url)
+    
     start_time = time.time()
     
     logger.info(
-        "Starting smart git ingestion: %s (branch: %s)",
+        "Starting smart git ingestion: %s (branch: %s, local_path: %s)",
         repo_url,
         branch,
+        local_path,
     )
     
     # Log check update start
@@ -1897,15 +1911,84 @@ async def run_git_ingestion(
         if task_id:
             task_manager.update_progress(task_id=task_id, message="Analyzing repository...")
 
-        # Use process_incremental (auto-detects mode)
-        result = await ingestor.process_incremental(
-            repo_url=repo_url,
-            branch=branch,
-            clone_url=clone_url,
-            context_description=context_description,
-            file_context_map=file_context_map,  # Phase 3.5.1
-            project_tag=project_tag,  # Phase 3.7.3
-        )
+        # NEW: Handle local_path mode - REUSE walk_and_process_files
+        if local_path:
+            logger.info(f"Local path mode: Processing {repo_url}")
+            repo_path = PathlibPath(repo_url)
+            
+            if not repo_path.exists():
+                raise ValueError(f"Local path does not exist: {repo_url}")
+            
+            if not repo_path.is_dir():
+                raise ValueError(f"Local path is not a directory: {repo_url}")
+            
+            if task_id:
+                task_manager.update_progress(
+                    task_id=task_id, 
+                    message=f"Processing local directory: {repo_name}...", 
+                    delta=20
+                )
+            
+            # 1. REUSE existing walker (Validates, Filters, Splits, Enriches)
+            # CRITICAL: This method is SAFE, it does not delete files
+            chunks = await ingestor.walk_and_process_files(
+                repo_path=repo_path, 
+                repo_name=repo_name, 
+                branch="local",
+                project_tag=project_tag
+            )
+            
+            chunks_added = 0
+            if chunks:
+                if task_id:
+                    task_manager.update_progress(
+                        task_id=task_id, 
+                        message=f"Embedding {len(chunks)} chunks...", 
+                        delta=50
+                    )
+                
+                # 2. Embed (Async) - Reusing service logic
+                embedding_service = await ingestor._get_embedding_service()
+                texts = [chunk["content"] for chunk in chunks]
+                embeddings = await embedding_service.embed_texts(texts)
+                
+                if task_id:
+                    task_manager.update_progress(
+                        task_id=task_id, 
+                        message=f"Storing {len(chunks)} chunks to vector database...", 
+                        delta=30
+                    )
+                
+                # 3. Store (Async)
+                vector_service = await ingestor._get_vector_service()
+                chunks_added = await vector_service.add_documents(
+                    documents=chunks,
+                    dense_vectors=embeddings["dense"],
+                    sparse_vectors=embeddings["sparse"],
+                )
+            
+            logger.info(
+                f"✅ Local ingest complete: {ingestor._stats['files_processed']} files, "
+                f"{chunks_added} chunks"
+            )
+            
+            result = {
+                "mode": "local_full",
+                "files_processed": ingestor._stats["files_processed"],
+                "chunks_added": chunks_added,
+                "chunks_deleted": 0,
+                "message": f"Local ingest: {chunks_added} chunks added from {repo_path}"
+            }
+        else:
+            # Original flow: clone from Git and use smart incremental
+            result = await ingestor.process_incremental(
+                repo_url=repo_url,
+                branch=branch,
+                clone_url=clone_url,
+                context_description=context_description,
+                file_context_map=file_context_map,  # Phase 3.5.1
+                project_tag=project_tag,  # Phase 3.7.3
+            )
         
         # Calculate duration
         duration_ms = int((time.time() - start_time) * 1000)

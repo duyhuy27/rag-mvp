@@ -2,18 +2,22 @@
 """Debug script to test ingestion payload."""
 
 import asyncio
+import os
+
 import httpx
 import json
 
 async def test_payload():
     """Test ingestion with various payloads."""
-    
-    # Payload from CLI
+    token = os.getenv("GITLAB_TOKEN", "")
+    base_url = os.getenv("GITLAB_URL", "https://gitlab.com")
+
+    # Payload from CLI - use GITLAB_TOKEN from env for clone_url
     payload1 = {
-        "repo_url": "https://gitlab.vnpt-technology.vn/enterprise/stc-mobile/flutter/camera-module-flutter.git",
+        "repo_url": f"{base_url}/your-group/your-repo.git",
         "branch": "develop",
-        "clone_url": "https://oauth2:glpat-GZTu5NfeKg9QJjNF-ejd@gitlab.vnpt-technology.vn/enterprise/stc-mobile/flutter/camera-module-flutter.git",
-        "context_description": "Flutter module to change from native to cross platform"
+        "clone_url": f"https://oauth2:{token}@{base_url.replace('https://', '').replace('http://', '')}/your-group/your-repo.git" if token else None,
+        "context_description": "Example Flutter/cross-platform module"
     }
     
     # Simplified payload

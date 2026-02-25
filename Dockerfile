@@ -14,9 +14,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 
-# Install build dependencies (including git for gitpython)
+# ================================
+# CRITICAL: Install C/C++ build tools for tree-sitter
+# tree-sitter requires gcc, g++, make to compile grammar libraries
+# ================================
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    gcc \
+    g++ \
+    make \
     git \
     && rm -rf /var/lib/apt/lists/*
 
@@ -24,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 
 # Install Python dependencies
+# Tree-sitter grammars will be compiled during this step
 RUN pip install --user -r requirements.txt
 
 # ==================================

@@ -282,6 +282,43 @@ def get_grok_styles() -> str:
             letter-spacing: 0.1em;
         }}
         
+        /* ===== THINKING STEPS (Gemini-style for Deep ask) ===== */
+        .thinking-block {{
+            background: linear-gradient(135deg, #0d0d0d 0%, #151515 100%);
+            border: 1px solid {COLOR_BORDER};
+            border-radius: {BORDER_RADIUS};
+            padding: {SPACING_MD};
+            margin-bottom: {SPACING_SM};
+        }}
+        .thinking-header {{
+            font-family: {FONT_MONO};
+            font-size: 0.75rem;
+            color: {COLOR_TEXT_DIM};
+            text-transform: uppercase;
+            letter-spacing: 0.1em;
+            margin-bottom: {SPACING_SM};
+        }}
+        .thinking-step {{
+            font-family: {FONT_SANS};
+            font-size: 0.9rem;
+            color: {COLOR_TEXT_MAIN};
+            line-height: 1.5;
+            padding: {SPACING_XS} 0;
+            padding-left: 1.5rem;
+            position: relative;
+            border-left: 1px solid transparent;
+        }}
+        .thinking-step + .thinking-step {{
+            border-top: 1px solid rgba(255,255,255,0.04);
+        }}
+        .thinking-num {{
+            position: absolute;
+            left: 0;
+            font-family: {FONT_MONO};
+            font-size: 0.7rem;
+            color: {COLOR_TEXT_MUTED};
+            font-weight: 600;
+        }}
         /* ===== SCROLLBAR ===== */
         ::-webkit-scrollbar {{
             width: 8px;

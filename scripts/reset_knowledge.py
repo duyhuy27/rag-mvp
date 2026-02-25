@@ -36,6 +36,7 @@ async def reset_knowledge_base():
     vector_service = VectorService(settings)
     
     try:
+        await vector_service.connect()
         # Check if collection exists
         collections = await vector_service.client.get_collections()
         collection_names = [c.name for c in collections.collections]
@@ -49,7 +50,7 @@ async def reset_knowledge_base():
         
         # Re-create collection
         logger.info("Creating fresh collection: %s", settings.collection_name)
-        await vector_service.ensure_collection()
+        await vector_service.ensure_collection_exists()
         logger.info("✅ Collection created successfully")
         
         # Verify
@@ -66,7 +67,7 @@ async def reset_knowledge_base():
         logger.error("Failed to reset knowledge base: %s", e)
         raise
     finally:
-        await vector_service.close()
+        await vector_service.disconnect()
 
 
 if __name__ == "__main__":

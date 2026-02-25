@@ -13,7 +13,7 @@ Features:
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
@@ -200,6 +200,148 @@ class GitLabService:
                 message="Failed to fetch GitLab group projects",
                 details={"group_id": group_id, "error": str(e)},
             ) from e
+
+    async def construct_clone_url(self, repo_url: str) -> str:
+        """
+        Construct an authenticated clone URL for a GitLab repository.
+
+        This method wraps prepare_clone_url and uses the service's configured token.
+
+        Args:
+            repo_url: The original repository URL (HTTPS).
+
+        Returns:
+            Authenticated clone URL with embedded OAuth2 token.
+
+        Raises:
+            VectorStoreException: If token is not configured.
+        """
+        if not self.settings.gitlab_token:
+            raise VectorStoreException(
+                message="GitLab token not configured. Cannot construct authenticated clone URL.",
+                details={"repo_url": repo_url},
+            )
+
+        # Remove trailing slash if present
+        repo_url = repo_url.rstrip('/')
+        
+        # Add .git suffix if not present
+        if not repo_url.endswith(".git"):
+            repo_url = f"{repo_url}.git"
+
+        return self.prepare_clone_url(repo_url, self.settings.gitlab_token)
+
+    async def get_merge_request_details(self, mr_url: str) -> Dict[str, Any]:
+        """
+        Fetch MR details and changes from a GitLab MR URL.
+
+        Args:
+            mr_url: Merge Request URL (e.g., https://gitlab.com/group/repo/-/merge_requests/123).
+
+        Returns:
+            Dict with MR metadata and changes payload.
+
+        Raises:
+            VectorStoreException: If parsing or API calls fail.
+        """
+        project_path, mr_iid = self._parse_mr_url(mr_url)
+        encoded_project = quote(project_path, safe="")
+
+        try:
+            mr_response = await self.client.get(
+                f"/api/v4/projects/{encoded_project}/merge_requests/{mr_iid}"
+            )
+            mr_response.raise_for_status()
+            mr_info = mr_response.json()
+
+            changes_response = await self.client.get(
+                f"/api/v4/projects/{encoded_project}/merge_requests/{mr_iid}/changes"
+            )
+            changes_response.raise_for_status()
+            changes = changes_response.json()
+
+            return {
+                "mr_info": mr_info,
+                "changes": changes,
+                "project_path": project_path,
+                "mr_iid": mr_iid,
+            }
+        except Exception as e:
+            logger.error("Failed to fetch MR details: %s", str(e))
+            raise VectorStoreException(
+                message="Failed to fetch merge request details",
+                details={"mr_url": mr_url, "error": str(e)},
+            ) from e
+
+    async def get_merge_request_diff(self, mr_url: str) -> str:
+        """
+        Fetch and format MR diff from a GitLab MR URL.
+
+        Args:
+            mr_url: Merge Request URL.
+
+        Returns:
+            str: Unified diff string.
+
+        Raises:
+            VectorStoreException: If parsing or API calls fail.
+        """
+        details = await self.get_merge_request_details(mr_url)
+        changes = details.get("changes", {})
+        return self._format_changes_to_diff(changes)
+
+    def _parse_mr_url(self, mr_url: str) -> Tuple[str, int]:
+        """
+        Parse MR URL to extract project path and MR IID.
+
+        Args:
+            mr_url: GitLab MR URL.
+
+        Returns:
+            Tuple of (project_path, mr_iid).
+
+        Raises:
+            VectorStoreException: If URL is invalid.
+        """
+        parsed = urlparse(mr_url)
+        if not parsed.path:
+            raise VectorStoreException(
+                message="Invalid MR URL",
+                details={"mr_url": mr_url},
+            )
+
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        try:
+            mr_index = segments.index("-")
+            if segments[mr_index + 1] != "merge_requests":
+                raise ValueError("Not a merge request URL")
+            mr_iid = int(segments[mr_index + 2])
+            project_path = "/".join(segments[:mr_index])
+            return project_path, mr_iid
+        except Exception as e:
+            raise VectorStoreException(
+                message="Failed to parse MR URL",
+                details={"mr_url": mr_url, "error": str(e)},
+            ) from e
+
+    def _format_changes_to_diff(self, changes: Dict[str, Any]) -> str:
+        """
+        Convert GitLab MR changes payload to unified diff string.
+
+        Args:
+            changes: GitLab changes payload.
+
+        Returns:
+            str: Unified diff string.
+        """
+        diff_blocks: List[str] = []
+        for change in changes.get("changes", []):
+            old_path = change.get("old_path", "unknown")
+            new_path = change.get("new_path", "unknown")
+            diff = change.get("diff", "")
+            header = f"diff --git a/{old_path} b/{new_path}"
+            diff_blocks.append(f"{header}\n{diff}".strip())
+        return "\n\n".join(diff_blocks).strip()
 
     @staticmethod
     def prepare_clone_url(http_url: str, token: str) -> str:

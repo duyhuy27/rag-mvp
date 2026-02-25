@@ -197,6 +197,7 @@ async def ingest_git_repo(
         clone_url=request.clone_url,  # NEW: GitLab authenticated URL
         context_description=request.context_description,  # NEW: Context metadata
         file_context_map=request.file_context_map,  # Phase 3.5.1: Per-file context
+        local_path=request.local_path,  # NEW: Local directory ingestion
     )
     
     return GitIngestResponse(

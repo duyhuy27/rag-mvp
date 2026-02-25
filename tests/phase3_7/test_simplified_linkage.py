@@ -126,6 +126,7 @@ async def test_simplified_code_doc_linkage(test_project_and_services):
     logger.info("Sparse content: %s", query_embeddings["sparse"][:1])
 
     results = await vector_service.hybrid_search(
+        query=query,
         dense_vector=query_embeddings["dense"][0],
         sparse_vector=query_embeddings["sparse"][0],
         limit=10,
